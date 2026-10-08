@@ -8,14 +8,14 @@ from queue import Queue,Empty
 import threading
 import time
 from uuid import uuid4
-from .controls import ConflictError
-from .drivers import DeviceRouter,default_registry
-from .engine import Engine
-from .storage import Store,digest,encode
-from .validation import validate
-from .recipes import operation_catalog,default_recipe,preview_recipe
+from ..execution.controls import ConflictError
+from ..devices.drivers import DeviceRouter,default_registry
+from ..execution.engine import Engine
+from ..persistence.storage import Store,digest,encode
+from ..workflows.validation import validate
+from ..workflows.recipes import operation_catalog,default_recipe,preview_recipe
+from ..paths import EXAMPLES_DIR
 
-ROOT=Path(__file__).resolve().parents[1]
 SCENARIOS={'normal':{},'lost_ack':{'plate_01.pipette':'lost_ack'},'unknown':{'plate_01.move_to_scan':'unknown'}}
 
 
@@ -44,8 +44,8 @@ class PanelService:
     def _worker(self):
         self.engine=None;self.router=None;self.panel=None;self.current=None
         try:
-            self.cell=json.loads((ROOT/'examples/workcell.json').read_text(encoding='utf-8'))
-            self.flow=json.loads((ROOT/'examples/workflow.json').read_text(encoding='utf-8'))
+            self.cell=json.loads((EXAMPLES_DIR/'workcell.json').read_text(encoding='utf-8'))
+            self.flow=json.loads((EXAMPLES_DIR/'workflow.json').read_text(encoding='utf-8'))
             self.registry=default_registry()
             self.panel=Store(self.directory/'panel.sqlite')
             self.current=self.panel.meta('current')

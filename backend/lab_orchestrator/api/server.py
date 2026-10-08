@@ -5,15 +5,15 @@ import json
 import errno
 import os
 import socket
-from pathlib import Path
 import secrets
 from urllib.parse import urlsplit, unquote
-from .storage import DatabaseInUseError
-from .controls import ConflictError
-from .service import PanelService, BatchNotFoundError
+from ..persistence.storage import DatabaseInUseError
+from ..execution.controls import ConflictError
+from ..application.service import PanelService, BatchNotFoundError
+from ..paths import DEFAULT_DATA_DIR
 
 DEFAULT_FRONTEND_ORIGINS = ("http://127.0.0.1:5173", "http://localhost:5173")
-DEFAULT_DATA = Path(__file__).resolve().parents[2] / ".runtime" / "console"
+DEFAULT_DATA = DEFAULT_DATA_DIR
 
 
 def validate_origin(origin):

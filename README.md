@@ -22,7 +22,14 @@
 ```text
 backend/                 后端，独立运行
   run.py                 API 启动入口
-  lab_orchestrator/      调度、控制、驱动和 HTTP API
+  lab_orchestrator/      按功能分包的后端代码
+    api/                 HTTP API 与服务启动
+    application/         批次、模板和应用协调
+    workflows/           流程编译、预演与校验
+    execution/           调度、运行控制与恢复
+    devices/             设备接口、路由与模拟器
+    persistence/         数据库、事务与审计事件
+    demos/               模拟演示与报告
   examples/              设备与流程配置
   tests/                 后端测试
 frontend/                前端，独立运行

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from lab_orchestrator import Engine
 try:
-    from lab_orchestrator.drivers import DriverRegistry, DeviceRouter, default_registry
+    from lab_orchestrator.devices.drivers import DriverRegistry, DeviceRouter, default_registry
 except ImportError:
     DriverRegistry=DeviceRouter=default_registry=None
 

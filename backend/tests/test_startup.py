@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from lab_orchestrator.service import PanelService
+from lab_orchestrator.application.service import PanelService
 
 ROOT=Path(__file__).resolve().parents[1]
 

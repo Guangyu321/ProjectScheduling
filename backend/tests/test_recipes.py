@@ -6,11 +6,11 @@ import tempfile
 import unittest
 
 from lab_orchestrator import Engine, Simulator
-from lab_orchestrator.validation import validate
-from lab_orchestrator.service import PanelService
-from lab_orchestrator.controls import ConflictError
+from lab_orchestrator.workflows.validation import validate
+from lab_orchestrator.application.service import PanelService
+from lab_orchestrator.execution.controls import ConflictError
 try:
-    from lab_orchestrator.recipes import compile_recipe, preview_recipe, operation_catalog
+    from lab_orchestrator.workflows.recipes import compile_recipe, preview_recipe, operation_catalog
 except ImportError:
     compile_recipe = preview_recipe = operation_catalog = None
 
@@ -229,7 +229,7 @@ class RecipeServiceTests(unittest.TestCase):
         import threading
         from urllib.request import Request, urlopen
         from urllib.error import HTTPError
-        from lab_orchestrator.server import create_server
+        from lab_orchestrator.api.server import create_server
         server = create_server(self.service, port=0)
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         try:

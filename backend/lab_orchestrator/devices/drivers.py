@@ -5,7 +5,7 @@ import copy
 import hashlib
 import sqlite3
 from .simulator import Simulator
-from .storage import digest
+from ..persistence.storage import digest
 
 
 @runtime_checkable

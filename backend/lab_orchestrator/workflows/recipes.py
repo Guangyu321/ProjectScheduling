@@ -145,8 +145,8 @@ def _compile(cell, recipe):
 
 def preview_recipe(cell, recipe):
     """Exercise the actual scheduler against isolated, fault-free simulated devices."""
-    from .engine import Engine
-    from .simulator import Simulator
+    from ..execution.engine import Engine
+    from ..devices.simulator import Simulator
     flow = compile_recipe(cell, recipe)
     definitions = {s['id']: s for s in flow['steps']}
     with tempfile.TemporaryDirectory(prefix='labflow-preview-') as directory:

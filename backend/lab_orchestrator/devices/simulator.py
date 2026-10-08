@@ -2,7 +2,7 @@
 from pathlib import Path
 import json
 import sqlite3
-from .storage import digest,encode
+from ..persistence.storage import digest,encode
 
 
 class Simulator:

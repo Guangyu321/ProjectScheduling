@@ -1,6 +1,6 @@
 """Durable operator controls; mutations share the engine's transaction boundary."""
 import json
-from .storage import encode
+from ..persistence.storage import encode
 
 
 class ConflictError(ValueError):

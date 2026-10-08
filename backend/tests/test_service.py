@@ -7,8 +7,8 @@ import unittest
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
 try:
-    from lab_orchestrator.service import PanelService
-    from lab_orchestrator.server import create_server
+    from lab_orchestrator.application.service import PanelService
+    from lab_orchestrator.api.server import create_server
 except ImportError:
     PanelService=create_server=None
 ROOT=Path(__file__).resolve().parents[1]
