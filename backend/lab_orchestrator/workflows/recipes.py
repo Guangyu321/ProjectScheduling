@@ -10,6 +10,8 @@ from .recipe_program import MAX_ACTIONS, expand_program, parse_program, validate
 from .validation import require, index, require_available_route, validate
 
 TRANSPORT_CAPABILITY = 'plate.transport'
+NEXT_DEVICE = '$next'
+FINAL_LOCATION = '$final'
 LABELS = {
     TRANSPORT_CAPABILITY: ('机械臂转运', '', 2),
     'identity.scan': ('扫码', 'SIM_SCAN_V1', 1),
@@ -49,17 +51,19 @@ def default_recipe(cell, flow):
         step_id = step['id'].split('.', 1)[1]
         timing = {key: step[key] for key in ('estimated_duration_s', 'timeout_s')}
         if step['kind'] == 'transport':
-            # Let the compiler route the plate to its own final slot and the scheduler choose the liquid handler.
-            to_liquid_handler = following.get('capability') == 'liquid.transfer' and following.get('location') == step['target']
-            if step['target'] != first['final_location'] and not to_liquid_handler:
-                operations.append({'id': 'robot_' + step_id.removeprefix('move_to_'),
-                                   'capability': TRANSPORT_CAPABILITY, 'device_id': cell['transport']['robot_id'],
-                                   'target': step['target'], **timing})
+            target = step['target']
+            if target == first['final_location']:
+                target = FINAL_LOCATION
+            elif following.get('capability') == 'liquid.transfer' and following.get('location') == target:
+                target = NEXT_DEVICE
+            operations.append({'id': 'robot_' + step_id.removeprefix('move_to_'),
+                               'capability': TRANSPORT_CAPABILITY, 'device_id': cell['transport']['robot_id'],
+                               'target': target, **timing})
         else:
             operations.append({'id': step_id, 'capability': step['capability'],
                                'method_id': step['parameters'].get('method_id', 'SIM_SCAN_V1'), **timing})
     return {
-        'id': 'builtin_robot_demo', 'name': '机械臂转运双板示例', 'version': 2,
+        'id': 'builtin_robot_demo', 'name': '机械臂转运双板示例', 'version': 3,
         'execution_mode': 'parallel', 'plates': copy.deepcopy(flow['plates']), 'operations': operations,
     }
 
@@ -70,7 +74,7 @@ def _identifier(value, label):
 
 
 def compile_recipe(cell, recipe):
-    """Bind capabilities and generate transports without mutating input or live state."""
+    """Bind the enabled recipe actions without mutating input or live state."""
     try:
         return _compile(cell, recipe)
     except (KeyError, TypeError, AttributeError) as exc:
@@ -124,7 +128,7 @@ def _compile(cell, recipe):
         if is_transport:
             name = f"机械臂步骤 {op['id']}"
             require(op.get('device_id', '') in ('', robot_id), f'{name}：请选择工作站机械臂')
-            require(op.get('target') in reachable, f'{name}：请选择可达的目标板位')
+            require(op.get('target') in reachable | {NEXT_DEVICE, FINAL_LOCATION}, f'{name}：请选择可达的目标板位')
             require(not op.get('source') or op['source'] in reachable, f'{name}：源板位不可达')
         elif op['capability'] != 'identity.scan':
             require(isinstance(op.get('method_id'), str) and 0 < len(op['method_id'].strip()) <= 200, '请填写方法标识（最多 200 字）')
@@ -134,8 +138,22 @@ def _compile(cell, recipe):
     require(any(plans.values()), '当前样品板和条件没有可执行的设备步骤')
     steps = []; previous_plate_end = None
     assigned_duration = Counter()
+
+    def process_candidates(op, plate, allowed_locations):
+        candidates = [slot for slot in locations.values()
+                      if slot['id'] in allowed_locations and slot['device_id'] in devices
+                      and op['capability'] in devices[slot['device_id']]['capabilities']
+                      and devices[slot['device_id']]['state'] == 'idle'
+                      and plate['type'] in devices[slot['device_id']]['plate_types']
+                      and plate['type'] in slot['plate_types']
+                      and (not op.get('device_id') or slot['device_id'] == op['device_id'])
+                      and (not op.get('location') or slot['id'] == op['location'])]
+        require(candidates, f"步骤 {op['id']}：没有满足 {op['capability']}、设备和板位约束的可用设备")
+        return candidates
+
     for plate in plates.values():
         current = plate['initial_location']
+        final = plate['final_location']
         previous = previous_plate_end if mode == 'serial' else None
         seen = set()
         repeated = 0
@@ -146,15 +164,8 @@ def _compile(cell, recipe):
                     'depends_on': [previous] if previous else [], **fields}
             steps.append(step); previous = step['id']
 
-        def move(target, suffix, *, duration=2, timeout=10):
-            nonlocal current
-            if current != target:
-                append_step(suffix, kind='transport', capability=TRANSPORT_CAPABILITY,
-                            device_id=robot_id, source=current, target=target,
-                            parameters={}, estimated_duration_s=duration, timeout_s=timeout)
-                current = target
-
-        for op in plans[plate['id']]:
+        actions = plans[plate['id']]
+        for action_index, op in enumerate(actions):
             suffix = op['id']
             if suffix in seen:
                 repeated += 1
@@ -167,34 +178,43 @@ def _compile(cell, recipe):
                 name = f"样品板 {plate['id']} 的机械臂步骤 {op['id']}"
                 require(current in reachable and op.get('source', '') in ('', current),
                         f'{name}：源板位与当前板位 {current} 不一致或不可达')
-                require(op['target'] != current, f'{name}：目标板位与源板位相同')
-                move(op['target'], suffix, duration=op['estimated_duration_s'], timeout=op['timeout_s'])
+                target = op['target']
+                if target == FINAL_LOCATION:
+                    target = final
+                elif target == NEXT_DEVICE:
+                    following = actions[action_index + 1] if action_index + 1 < len(actions) else None
+                    require(following and following['capability'] != TRANSPORT_CAPABILITY,
+                            f'{name}：选择「下一设备的板位」时，后面需接一条设备操作')
+                    candidates = process_candidates(following, plate, reachable - {current})
+                    storage = following['capability'].startswith('storage.')
+                    target = min(candidates, key=lambda slot: (
+                        following['capability'] == 'storage.store' and slot['id'] != final,
+                        assigned_duration[slot['device_id']] if mode == 'parallel' and not storage else 0,
+                        slot['id'],
+                    ))['id']
+                require(target in reachable, f'{name}：目标板位 {target} 不可达')
+                require(target != current, f'{name}：目标板位与源板位相同')
+                append_step(suffix, kind='transport', capability=TRANSPORT_CAPABILITY,
+                            device_id=robot_id, source=current, target=target, parameters={},
+                            estimated_duration_s=op['estimated_duration_s'], timeout_s=op['timeout_s'])
+                current = target
                 continue
-            candidates = [p for p in locations.values()
-                          if p['device_id'] in devices
-                          and op['capability'] in devices[p['device_id']]['capabilities']
-                          and devices[p['device_id']]['state'] == 'idle'
-                          and plate['type'] in devices[p['device_id']]['plate_types']
-                          and plate['type'] in p['plate_types']
-                          and (p['id'] == current or p['id'] in reachable)
-                          and (not op.get('device_id') or p['device_id'] == op['device_id'])
-                          and (not op.get('location') or p['id'] == op['location'])]
-            require(candidates, f"步骤 {op['id']}：没有满足 {op['capability']}、设备和板位约束的可用设备")
-            preferred = plate['final_location'] if op['capability'] == 'storage.store' else current
-            balance = mode == 'parallel' and not op['capability'].startswith('storage.')
-            target = min(candidates, key=lambda p: (
-                p['id'] != preferred,
-                assigned_duration[p['device_id']] if balance else 0,
-                p['id'] != current, p['id'],
-            ))
-            assigned_duration[target['device_id']] += op['estimated_duration_s']
-            move(target['id'], 'move_to_' + suffix)
+            candidates = process_candidates(op, plate, reachable | {current})
+            targets = {slot['id'] for slot in candidates}
+            if current not in targets:
+                label = LABELS.get(op['capability'], (op['capability'],))[0]
+                target_text = '、'.join(sorted(targets))
+                raise ValueError(f"样品板 {plate['id']} 的 {label}步骤（{op['id']}）：当前在 {current}，"
+                                 f'需要到达 {target_text}。请在此步骤前添加机械臂转运。')
+            device_id = locations[current]['device_id']
+            assigned_duration[device_id] += op['estimated_duration_s']
             parameters = ({'expected_barcode': plate['barcode']} if op['capability'] == 'identity.scan'
                           else {'method_id': op['method_id']})
-            append_step(suffix, kind='process', capability=op['capability'], device_id=target['device_id'],
-                        location=target['id'], parameters=parameters,
+            append_step(suffix, kind='process', capability=op['capability'], device_id=device_id,
+                        location=current, parameters=parameters,
                         estimated_duration_s=op['estimated_duration_s'], timeout_s=op['timeout_s'])
-        move(plate['final_location'], 'move_to_finish')
+        require(current == final, f"样品板 {plate['id']} 在结束时仍位于 {current}，最终板位为 {final}。"
+                '请在结束前添加机械臂转运。')
         previous_plate_end = previous
     workflow = {'schema_version': 1, 'simulation_only': True, 'definition_id': recipe['id'],
                 'name': recipe['name'], 'version': recipe['version'],

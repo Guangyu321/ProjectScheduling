@@ -33,7 +33,7 @@ function position(step) {
             </div>
         </div>
     </div>
-    <details class="preview-route"><summary>查看生成的转运与执行步骤</summary>
+    <details class="preview-route"><summary>查看仿真执行步骤</summary>
         <div class="table-scroll"><table><thead><tr><th>样品板</th><th>动作</th><th>设备</th><th>位置</th><th>预计区间</th></tr></thead>
             <tbody><tr v-for="row in rows" :key="row.step_id">
                 <td>{{ row.plate_id }}</td><td>{{ steps.get(row.step_id).kind === 'transport' ? '转运' : operationLabel(steps.get(row.step_id).capability) }}</td>

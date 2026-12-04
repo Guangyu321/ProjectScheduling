@@ -520,6 +520,8 @@ defineExpose({ runOptions });
                                     <label>目标板位<select :value="selectedOperation.target || ''" data-op-field="target"
                                         @change="selectedOperation.target = $event.target.value; changed()">
                                         <option value="" disabled>请选择目标板位</option>
+                                        <option value="$next">下一设备的板位（按能力匹配）</option>
+                                        <option value="$final">样品板的最终板位</option>
                                         <option v-for="slot in locations" :key="slot.id" :value="slot.id">{{ slot.id }}</option>
                                     </select></label>
                                 </template>
@@ -538,7 +540,7 @@ defineExpose({ runOptions });
                         </template>
                         <template v-else-if="selectedNode">
                             <h3>{{ selectedNode === startId ? '开始' : '结束' }}</h3>
-                            <p class="muted">{{ selectedNode === startId ? '创建批次后从样品板的初始位置开始执行。' : '完成操作后，样品板转移到各自的最终板位。' }}</p>
+                            <p class="muted">{{ selectedNode === startId ? '创建批次后从样品板的初始位置开始执行。' : '流程结束时核对最终板位。如需移板，请在结束前添加机械臂转运。' }}</p>
                             <button type="button" @click="emit('navigate', 'flow-settings')">配置样品板</button>
                         </template>
                         <p v-else class="flow-property-hint">选择执行步骤，配置设备参数或控制条件。</p>

@@ -118,7 +118,7 @@ defineExpose({ reveal, clearDrop });
                 :data-node-id="endId" :aria-pressed="selected === endId"
                 @click="emit('select', endId)" @dragover.stop="allowDrop($event, operations.length)" @drop.stop="drop($event, operations.length)">
                 <span class="flow-row-index">—</span><span class="flow-row-item"><span class="flow-icon flow-icon-end">E</span><strong>结束</strong></span>
-                <span class="flow-row-device">移至最终板位</span><span class="flow-row-state">固定</span>
+                <span class="flow-row-device">核对最终板位</span><span class="flow-row-state">固定</span>
             </button>
         </div>
     </section>

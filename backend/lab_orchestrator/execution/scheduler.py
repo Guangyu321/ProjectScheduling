@@ -1,4 +1,5 @@
 """Evaluate whether a workflow step can be dispatched from current station facts."""
+from ..workflows.recipes import FINAL_LOCATION, NEXT_DEVICE, TRANSPORT_CAPABILITY
 from ..workflows.validation import plate_capacity, resources_for, step_devices
 
 
@@ -44,8 +45,8 @@ class Scheduler:
                 continue
             suffix = step['id'].removeprefix(step['plate_id'] + '.')
             op = operations.get(suffix, {})
-            uses_current_position = (op.get('capability') == 'plate.transport' and not op.get('source')
-                                     and op.get('target') == step['target'])
+            uses_current_position = (op.get('capability') == TRANSPORT_CAPABILITY and not op.get('source')
+                                     and op.get('target') in (step['target'], FINAL_LOCATION, NEXT_DEVICE))
             if suffix.startswith('move_to_') or uses_current_position:
                 next_move[step['depends_on'][0]] = step
         routes = {}
@@ -56,10 +57,15 @@ class Scheduler:
             if (process['kind'] != 'process' or process['capability'].startswith('storage.')
                     or op.get('capability') != process['capability'] or op.get('device_id') or op.get('location')):
                 continue
-            arrival = steps.get(f'{plate}.move_to_{suffix}')
+            dependencies = process['depends_on']
+            arrival = steps.get(dependencies[0]) if len(dependencies) == 1 else None
             departure = next_move.get(process['id'])
-            if (not arrival or arrival['kind'] != 'transport' or process['depends_on'] != [arrival['id']]
+            if (not arrival or arrival['kind'] != 'transport' or arrival['plate_id'] != plate
                     or not departure or departure['plate_id'] != plate):
+                continue
+            arrival_suffix = arrival['id'].removeprefix(plate + '.')
+            if (arrival_suffix != f'move_to_{suffix}'
+                    and operations.get(arrival_suffix, {}).get('target') != NEXT_DEVICE):
                 continue
             slots = []
             for location in self.reachable:
