@@ -6,7 +6,8 @@ from pathlib import Path
 from uuid import uuid4
 from ..persistence.storage import Store,digest,encode
 from .controls import Controls
-from ..workflows.validation import validate,resources_for
+from .scheduler import Scheduler
+from ..workflows.validation import validate
 
 
 class Engine(Controls):
@@ -19,6 +20,7 @@ class Engine(Controls):
         if Path(db_path).resolve()==getattr(simulator,'path',None):
             raise ValueError('Device ledger and controller database must be separate')
         self.cell=copy.deepcopy(workcell)
+        self.scheduler = Scheduler(self.cell)
         self.simulator=simulator
         self.store=Store(db_path)
         try:
@@ -50,8 +52,8 @@ class Engine(Controls):
             db.execute('INSERT INTO runs VALUES(?,?,?,?,?)',(run_id,key,body_hash,encode(workflow),'running'))
             for step in workflow['steps']:
                 db.execute('INSERT INTO steps VALUES(?,?,?,?)',(step['id'],run_id,encode(step),'pending'))
-            for plate in workflow['plates']:
-                db.execute('INSERT INTO plates VALUES(?,?,?)',(plate['id'],plate['initial_location'],'known'))
+            for order, plate in enumerate(workflow['plates'], start=1):
+                db.execute('INSERT INTO plates VALUES(?,?,?,?)',(plate['id'],plate['initial_location'],'known',order))
             self.store.event(self.now,'run_submitted',run_id,{'definition_id':workflow['definition_id'],'version':workflow['version']})
         return run_id
 
@@ -96,10 +98,9 @@ class Engine(Controls):
         ended=evidence['ended']; result=evidence['result']
         if step['kind']=='transport':
             plate=db.execute('SELECT location FROM plates WHERE id=?',(step['plate_id'],)).fetchone()
-            occupied=db.execute('SELECT id FROM plates WHERE location=?',(step['target'],)).fetchone()
-            if plate['location']!=step['source'] or occupied:
+            if plate['location']!=step['source'] or not self._position_has_capacity(db, step['target'], step['plate_id']):
                 raise RuntimeError('Persisted plate positions contradict reserved transport')
-            db.execute('UPDATE plates SET location=?,certainty=? WHERE id=?',(step['target'],'known',step['plate_id']))
+            self.store.move_plate(step['plate_id'], step['target'])
         db.execute('UPDATE commands SET state=?,ended=?,result=? WHERE id=?',('succeeded',ended,encode(result),command['id']))
         db.execute('UPDATE steps SET state=? WHERE id=?',('succeeded',step['id']))
         db.execute('DELETE FROM locks WHERE command_id=?',(command['id'],))
@@ -110,6 +111,10 @@ class Engine(Controls):
         if case and case['state']=='open' and not result.get('manual_observation'):
             self.store.event(self.now,'recovery_device_verified',command['id'])
         db.execute("UPDATE recovery_cases SET state='resolved',decision=COALESCE(decision,'device_verified') WHERE command_id=?",(command['id'],))
+
+    def _position_has_capacity(self, db, location, plate_id):
+        others = db.execute('SELECT location FROM plates WHERE location=? AND id!=?', (location, plate_id))
+        return self.scheduler.has_capacity(location, (row['location'] for row in others))
 
     def _poll(self):
         db=self.store.db
@@ -166,29 +171,33 @@ class Engine(Controls):
                 db.execute('UPDATE runs SET state=?',(state,))
                 self.store.event(self.now,'run_'+state,run['id'])
 
-    def _reserve(self,step):
-        required=resources_for(self.cell,step)
-        devices={d['id']:d for d in self.cell['devices']}
-        locations={p['id']:p for p in self.cell['locations']}
-        positions=[step['source'],step['target']] if step['kind']=='transport' else [step['location']]
-        involved={step['device_id']} | {locations[p]['device_id'] for p in positions if locations[p]['device_id']}
+    def _bind_route(self, db, step, route):
+        process_id, departure_id, _ = route
+        location = step['target']
+        device_id = self.scheduler.locations[location]['device_id']
+        updates = {step['id']: {'target': location},
+                   process_id: {'location': location, 'device_id': device_id},
+                   departure_id: {'source': location}}
+        workflow = self.workflow()
+        for definition in workflow['steps']:
+            if definition['id'] in updates:
+                definition.update(updates[definition['id']])
+                db.execute('UPDATE steps SET body=? WHERE id=?', (encode(definition), definition['id']))
+        db.execute('UPDATE runs SET body=?', (encode(workflow),))
+        self.store.event(self.now, 'auto_device_assigned', process_id, {'device_id': device_id, 'location': location})
+
+    def _reserve(self,step,route):
         with self.store.transaction() as db:
-            if any(devices[owner]['state']!='idle' for owner in involved):
+            held = {row['resource'] for row in db.execute('SELECT resource FROM locks')}
+            plates = db.execute('SELECT * FROM plates ORDER BY position_order,id').fetchall()
+            positions = {plate['id']: plate['location'] for plate in plates}
+            certainty = {plate['id']: plate['certainty'] for plate in plates}
+            chosen, required, reason, _ = self.scheduler.choose_route(step, route, held, positions, certainty)
+            if reason:
                 return None
-            for resource in required:
-                if db.execute('SELECT 1 FROM locks WHERE resource=?',(resource,)).fetchone():
-                    return None
-            if step['kind']=='transport':
-                gripper=step['device_id']+'.slot1'
-                held=db.execute('SELECT id FROM plates WHERE location=?',(gripper,)).fetchone()
-                if held and (held['id']!=step['plate_id'] or step['source']!=gripper):
-                    return None
-            plate=db.execute('SELECT * FROM plates WHERE id=?',(step['plate_id'],)).fetchone()
-            source=step['source'] if step['kind']=='transport' else step['location']
-            if plate['certainty']!='known' or plate['location']!=source:
-                return None
-            if step['kind']=='transport' and db.execute('SELECT 1 FROM plates WHERE location=?',(step['target'],)).fetchone():
-                return None
+            if chosen is not step:
+                self._bind_route(db, chosen, route)
+                step = chosen
             command_id=str(uuid4())
             attempt=db.execute('SELECT COALESCE(MAX(attempt),0)+1 FROM commands WHERE step_id=?',(step['id'],)).fetchone()[0]
             db.execute('INSERT INTO commands VALUES(?,?,?,?,?,?,?,?)',(command_id,step['id'],'dispatching',self.now,None,encode(required),None,attempt))
@@ -197,7 +206,7 @@ class Engine(Controls):
             if step['kind']=='transport':
                 db.execute('UPDATE plates SET certainty=? WHERE id=?',('unknown',step['plate_id']))
             self.store.event(self.now,'command_intent',step['id'],{'command_id':command_id,'resources':required})
-        return command_id
+        return command_id, step
 
     def tick(self,now):
         """Advance virtual time, reconcile in-flight work, then dispatch ready steps."""
@@ -208,20 +217,19 @@ class Engine(Controls):
             self.store.set_meta('now',self.now)
         self._poll()
         db=self.store.db
-        run=db.execute('SELECT state FROM runs').fetchone()
-        if not run or run['state']!='running':
+        if self.run_state() != 'running':
             return
-        rows=db.execute('SELECT * FROM steps ORDER BY id').fetchall()
-        states={r['id']:r['state'] for r in rows}
-        for row in rows:
-            if row['state']!='pending':
+        rows = db.execute('SELECT * FROM steps ORDER BY id').fetchall()
+        states = {row['id']: row['state'] for row in rows}
+        definitions = (json.loads(row['body']) for row in rows if row['state'] == 'pending')
+        routes = self.scheduler.automatic_routes(self.workflow())
+        for step, dependencies in self.scheduler.pending_steps(definitions, states):
+            if dependencies:
                 continue
-            step=json.loads(row['body'])
-            if any(states[dep]!='succeeded' for dep in step['depends_on']):
+            reservation=self._reserve(step, routes.get(step['id']))
+            if reservation is None:
                 continue
-            command_id=self._reserve(step)
-            if command_id is None:
-                continue
+            command_id,step=reservation
             try:
                 self.simulator.submit(command_id,step,self.now)
             except Exception as exc:
@@ -243,6 +251,23 @@ class Engine(Controls):
         with self.store.transaction():
             self.store.event(self.now,'recovery_started','station')
         self._poll()
+
+    def run_state(self):
+        run = self.store.db.execute('SELECT state FROM runs').fetchone()
+        return run['state'] if run else 'empty'
+
+    def workflow(self):
+        run = self.store.db.execute('SELECT body FROM runs').fetchone()
+        return json.loads(run['body']) if run else None
+
+    def inspect_schedule(self, snapshot, *, service_error=None):
+        states = {step['id']: step['state'] for step in snapshot['steps']}
+        rows = self.store.db.execute("SELECT body FROM steps WHERE state='pending' ORDER BY id")
+        definitions = (json.loads(row['body']) for row in rows)
+        run_state = 'error' if service_error and snapshot['state'] == 'running' else snapshot['state']
+        return self.scheduler.inspect(definitions, states, run_state=run_state, locks=snapshot['locks'],
+                                      positions=snapshot['positions'], certainty=snapshot['certainty'],
+                                      routes=self.scheduler.automatic_routes(self.workflow()))
 
     def run_until_complete(self,max_ticks=10000):
         """Run bounded one-second simulation ticks; return on success or blocking."""
@@ -272,7 +297,7 @@ class Engine(Controls):
         """Return serializable state, actual intervals, alarms and audit events."""
         db=self.store.db
         run=db.execute('SELECT * FROM runs').fetchone()
-        plates=db.execute('SELECT * FROM plates ORDER BY id').fetchall()
+        plates=db.execute('SELECT * FROM plates ORDER BY position_order,id').fetchall()
         commands=[]
         for row in db.execute('SELECT * FROM commands ORDER BY started,step_id'):
             item=dict(row); item['resources']=json.loads(item['resources'])

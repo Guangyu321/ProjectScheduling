@@ -1,63 +1,73 @@
-# 前端
+# Vue 与 Electron 操作台
 
-独立的 HTML、CSS 和 JavaScript 操作台，通过 HTTP JSON 连接后端，不导入 Python 业务代码，不访问数据库。无需 Node 构建或 npm 安装。
+Vue 3 单文件组件通过 Vite 构建。网页版和 Electron 桌面版共用 `src/` 和 `dist/`。Python 服务独立执行排程并保存批次与模板。
 
-## 本地启动
+## 启动后端
 
-需要 Python 3.11+。在本目录运行：
+需要 Python 3.11+。在项目根目录开启一个终端：
+
+```powershell
+python backend/run.py
+```
+
+默认 API 为 `http://127.0.0.1:8765`。关闭桌面窗口、网页或前端服务后，运行中的批次由 Python 后端继续调度。
+
+## 启动 Electron 桌面版
+
+另开终端，进入项目的 `frontend` 目录。需要 Node.js 22.12+ 或 24+：
+
+```powershell
+npm.cmd ci
+npm.cmd run desktop
+```
+
+首次启动会获取 Electron 运行时。此命令构建 Vue 界面并打开桌面窗口。后端稍后启动时，操作台会自动尝试连接。桌面端可在启动前用环境变量指定其他本机后端，例如 `$env:LABFLOW_API_BASE = 'http://127.0.0.1:8766'`。
+
+可先用 `node --version` 检查当前终端使用的版本。Node.js 20 无法运行本项目的 Vite。若已经有前端服务监听 5173，直接打开已有页面即可。后端提示运行数据被占用时，先确认 8765 上的服务是否已经启动。
+
+桌面主进程在 `electron/main.cjs`，通过 `labflow://app` 加载构建产物，并将调度 API 请求转发至配置的本机后端。桌面端草稿保存在独立用户配置中，后端模板、批次记录由网页和桌面端共享。可用 JSON 导入导出带走草稿。
+
+## 启动网页版
+
+在 `frontend` 目录执行：
+
+```powershell
+npm.cmd ci
+npm.cmd run dev
+```
+
+浏览器打开 [本地操作台](http://127.0.0.1:5173)。开发服务支持热更新。用 `$env:VITE_API_BASE = 'http://127.0.0.1:8766'` 可覆盖开发或静态构建的默认 API。
+
+生产构建使用 `npm.cmd run build`。可部署 `dist/`，或用原本的 Python 静态服务启动：
 
 ```powershell
 python serve.py
-```
-
-或从项目根目录运行 `python frontend/serve.py`。浏览器打开 http://127.0.0.1:5173 。
-
-默认连接 http://127.0.0.1:8765 。运行时可指定其他 API：
-
-```powershell
+# 自定义前端和后端端口
 python serve.py --port 5180 --api-base http://127.0.0.1:8766
 ```
 
-后端需同时使用 `--port 8766 --frontend-origin http://127.0.0.1:5180`。后端来源配置必须与浏览器地址一致。API 地址是包含协议和端口的 origin，不含 /api 路径。
+静态服务通过 `/config.json` 提供 `--api-base`。修改浏览器前端来源时，后端需允许对应来源，例如 `python backend/run.py --port 8766 --frontend-origin http://127.0.0.1:5180`。API 配置填写包含协议和端口的地址。
 
-前端服务即使后端未启动也能显示页面；连接失败时页面会提示。后端恢复后刷新页面。关闭页面或前端服务不会暂停后台运行。
+重复运行 `serve.py` 时，如果当前端口提供相同的构建页面和 API 地址，启动入口会打印已有页面的地址。端口上运行其他程序或 API 地址不同时，启动入口会报告冲突。
 
-## 静态部署和配置
+## 代码目录
 
-`public/` 包含全部可部署资源：
-
-- `index.html`：页面结构。
-- `style.css`：页面样式。
-- `app.js`：视图、操作表单与 API 调用。
-- `composer.js` / `composer.css`：流程操作库、步骤编排、模板保存与预演。
-- `config.js`：默认 `window.LAB_CONFIG.apiBase`。
-
-使用本地 `serve.py` 时，`/config.js` 由 `--api-base` 生成，覆盖静态配置；直接静态托管 `public/` 时修改配置文件即可。两种方式都无需重新构建。静态服务器只应发布 public 目录，后端需要允许实际前端 origin。当前后端仍仅提供本机模拟控制。
-
-前端服务没有 API 代理，后端也不提供静态页面。两端可以独立修改、测试、启动和停止。
+- `src/App.vue` 提供导航、运行控制与工作站状态。
+- `src/components/` 包含流程编排、预演时间线、运行与调度视图、报警恢复和表单。
+- `src/useStation.js` 管理状态轮询、重连和控制操作。HTTP 请求集中在 `src/api.js`。
+- `public/` 保存现有界面样式。Vite 构建时将它们复制到 `dist/`。
+- `electron/main.cjs` 负责桌面窗口和本机 API 转发。
 
 ## 验证
 
-在本目录运行：
+在 `frontend` 目录运行：
 
 ```powershell
+npm.cmd run build
 python -m unittest discover -s tests -p test_frontend.py -v
-node --check public/app.js
-node --check public/composer.js
+$env:RUN_LEGACY_SMOKE = '1'
+node tests/browser-flexible.cjs
+node tests/electron-smoke.cjs
 ```
 
-完整浏览器验收需要额外提供 Playwright 和 Chrome，应用运行不依赖它们。两端服务启动且当前批次为空闲或终态后执行：
-
-```powershell
-node tests/browser-smoke.cjs
-```
-
-可用 `CONSOLE_URL` 指定前端地址，API 地址从运行时配置读取。脚本会新增两个模拟批次，验证创建、暂停、继续、取消、报警、人工恢复、完成与历史；截图写入项目根目录 `.runtime/browser-verification/`。Playwright 可通过 NODE_PATH 指向已安装模块。
-
-协议说明见 [操作台与驱动接口](../docs/05-console-and-drivers.md)。
-
-Windows 下前端端口采用独占监听；重复启动会提示端口冲突并退出，已有前端继续提供页面。停止原终端中的服务后即可重新启动。
-
-## 自由编排验收
-
-`node tests/browser-flexible.cjs` 自动启动隔离的前后端并使用独立数据目录，验证自由组合、重复与调序、预演、版本保存、运行控制及移动布局。使用 `PYTHON` 环境变量指定 Python，可用 `RUN_LEGACY_SMOKE=1` 同时执行原有浏览器恢复验收。运行说明见 [自由组合实验流程](../docs/06-flexible-workflows.md)。
+浏览器验收使用 Playwright 和 Chrome，Electron 验收使用 Playwright 和项目安装的 Electron。可通过 `NODE_PATH` 指定 Playwright 所在的 `node_modules`，通过 `PYTHON` 指定 Python 可执行文件。两个验收脚本用独立数据目录创建模拟批次，截图位于项目根目录的 `.runtime/`。

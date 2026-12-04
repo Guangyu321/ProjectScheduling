@@ -4,7 +4,7 @@ from typing import Protocol,runtime_checkable
 import copy
 import hashlib
 import sqlite3
-from .simulator import Simulator
+from .driver.adapter import DriverAdapter
 from ..persistence.storage import digest
 
 
@@ -47,7 +47,7 @@ class DriverRegistry:
 
 def default_registry():
     registry=DriverRegistry()
-    registry.register('simulated',lambda config,path:Simulator(path,faults=config.get('faults')))
+    registry.register('simulated',DriverAdapter)
     return registry
 
 

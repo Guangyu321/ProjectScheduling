@@ -60,6 +60,150 @@ class ServiceTests(unittest.TestCase):
             service.call('create',key='replacement',scenario='normal',actor='operator')
         self.assertEqual(service.call('state')['run_id'],state['run_id'])
 
+    def test_schedule_reports_dependencies_and_reserved_resources(self):
+        service = self.service()
+        state = service.call('create', key='schedule', actor='operator')
+        steps = {step['id']: step for step in state['schedule']}
+        self.assertEqual(steps['plate_01.move_to_scan']['status'], 'ready')
+        scan = steps['plate_01.scan']
+        self.assertEqual(scan['reason'], 'dependencies')
+        self.assertEqual(scan['waiting_for'], ['plate_01.move_to_scan'])
+
+        state = service.call('tick')
+        steps = {step['id']: step for step in state['schedule']}
+        self.assertEqual(steps['plate_01.move_to_scan']['status'], 'running')
+        other = steps['plate_02.move_to_scan']
+        self.assertEqual(other['reason'], 'resources')
+        self.assertIn('robot_1.processing', other['waiting_for'])
+        self.assertEqual(len(state['commands']), 1)
+
+    def test_device_downline_blocks_dispatch_and_survives_restart(self):
+        service = self.service()
+        first = service.call('create', key='device-management', actor='operator')
+        device_id = 'scanner_1'
+        state = service.call('set_device_enabled', device_id=device_id, enabled=False, actor='operator')
+        self.assertEqual(next(d for d in state['devices'] if d['id'] == device_id)['status'], 'disabled')
+        state = service.call('tick')
+        self.assertEqual(state['commands'], [])
+        self.assertEqual(next(s for s in state['schedule'] if s['id'] == 'plate_01.move_to_scan')['waiting_for'], [device_id])
+        service.close()
+
+        service = self.service()
+        state = service.call('state')
+        self.assertEqual(state['run_id'], first['run_id'])
+        self.assertFalse(next(d for d in state['devices'] if d['id'] == device_id)['enabled'])
+        state = service.call('set_device_enabled', device_id=device_id, enabled=True, actor='operator')
+        service.call('resume', actor='operator', expected_version=state['version'])
+        self.assertEqual(len(service.call('tick')['commands']), 1)
+        with self.assertRaisesRegex(ValueError, '占用'):
+            service.call('set_device_enabled', device_id=device_id, enabled=False, actor='operator')
+
+    def test_schedule_does_not_offer_dispatch_after_a_pause(self):
+        service = self.service()
+        state = service.call('create', key='paused-schedule', actor='operator')
+        paused = service.call('pause', actor='operator', expected_version=state['version'])
+        steps = {step['id']: step for step in paused['schedule']}
+        self.assertEqual(steps['plate_01.move_to_scan']['status'], 'waiting')
+        self.assertEqual(steps['plate_01.move_to_scan']['reason'], 'run_paused')
+        self.assertEqual(service.call('tick')['commands'], [])
+
+    def test_device_configuration_round_trip_updates_routes_and_survives_restart(self):
+        service = self.service()
+        revision = service.call('state')['workcell_revision']
+        state = service.call('create_device', actor='operator', expected_revision=revision,
+                             device={'kind': 'liquid_handler', 'number': 2, 'physical_location': 'A-02'})
+        added = next(row for row in state['devices'] if row['id'] == 'liquid_handler_2')
+        self.assertEqual((added['display_name'], added['status']), ('移液站-2', 'idle'))
+        configuration = json.loads((self.path / 'workcell.json').read_text(encoding='utf-8'))
+        self.assertIn('liquid_handler_2.slot1', configuration['transport']['reachable_locations'])
+        self.assertIn('liquid_handler_2.port', {row['id'] for row in configuration['resources']})
+        self.assertIn('liquid_handler_2.processing', {row['id'] for row in configuration['resources']})
+        detail = service.call('device', device_id='liquid_handler_2')
+        self.assertEqual(detail['slots'][0]['point'], 'liquid_handler_2.slot1')
+        recipe = service.call('bootstrap')['default_recipe']
+        recipe.update(id='dual_pipette', name='双移液站', execution_mode='parallel', operations=[
+            {'id': 'pipette', 'capability': 'liquid.transfer', 'method_id': 'SIM_PIPETTE',
+             'estimated_duration_s': 8, 'timeout_s': 18},
+        ])
+        report = service.call('preview_recipe', recipe=recipe)
+        transfers = [entry for entry in report['timeline'] if entry['step_id'].endswith('.pipette')]
+        self.assertEqual({entry['device_id'] for entry in transfers}, {'liquid_handler_1', 'liquid_handler_2'})
+        self.assertLess(max(entry['started'] for entry in transfers), min(entry['ended'] for entry in transfers))
+        recipe['operations'][0]['device_id'] = added['id']
+        service.call('save_recipe', actor='operator', expected_version=0, recipe=recipe)
+        with self.assertRaisesRegex(ValueError, '已更新'):
+            service.call('update_device', device_id=added['id'], actor='operator', expected_revision=revision,
+                         device={'physical_location': 'STALE'})
+        updated = service.call('update_device', device_id=added['id'], actor='operator',
+                               expected_revision=state['workcell_revision'], device={'number': 3, 'state': 'fault', 'slots': [
+                                   {'id': 'liquid_handler_2.slot1', 'point': 'PIPETTE-B-01', 'reachable': True},
+                                   {'point': 'PIPETTE-B-02', 'reachable': False},
+                               ]})
+        service.close()
+        service = self.service()
+        detail = service.call('device', device_id=added['id'])
+        self.assertEqual((detail['device']['display_name'], detail['device']['status']), ('移液站-3', 'fault'))
+        self.assertEqual([(p['point'], p['reachable']) for p in detail['slots']],
+                         [('PIPETTE-B-01', True), ('PIPETTE-B-02', False)])
+        with self.assertRaisesRegex(ValueError, '引用'):
+            service.call('delete_device', device_id=added['id'], actor='operator',
+                         expected_revision=updated['workcell_revision'])
+        service.call('delete_recipe', actor='operator', expected_version=1, recipe_id='dual_pipette', version=1, scope='template')
+        deleted = service.call('delete_device', device_id=added['id'], actor='operator',
+                               expected_revision=updated['workcell_revision'])
+        self.assertFalse(any(row['id'] == added['id'] for row in deleted['devices']))
+        self.assertNotIn('liquid_handler_2.slot1', json.loads((self.path / 'workcell.json').read_text(encoding='utf-8'))
+                         ['transport']['reachable_locations'])
+
+    def test_topology_changes_preserve_finished_batch_across_restart(self):
+        service = self.service()
+        run = service.call('create', key='old-topology', actor='operator')
+        payload = {'actor': 'operator', 'expected_revision': run['workcell_revision'], 'device': {'kind': 'liquid_handler'}}
+        with self.assertRaisesRegex(ValueError, '批次'):
+            service.call('create_device', **payload)
+        service.call('cancel', actor='operator', reason='topology update', expected_version=run['version'])
+        service.call('create_device', **payload)
+        service.close()
+        service = self.service()
+        state = service.call('state')
+        self.assertEqual((state['run_id'], state['state']), (run['run_id'], 'cancelled'))
+        self.assertIn('liquid_handler_2', {d['id'] for d in state['devices']})
+
+    def test_builtin_demo_redirects_to_idle_liquid_handler_and_keeps_explicit_transfer(self):
+        service = self.service()
+        initial = service.call('state')
+        service.call('create_device', actor='operator', expected_revision=initial['workcell_revision'],
+                     device={'kind': 'liquid_handler', 'number': 2})
+        builtin = service.call('bootstrap')['default_recipe']
+        preview = service.call('preview_recipe', recipe=builtin)
+        pipetting = [entry for entry in preview['timeline'] if entry['step_id'].endswith('.pipette')]
+        self.assertEqual({entry['device_id'] for entry in pipetting}, {'liquid_handler_1', 'liquid_handler_2'})
+        self.assertLess(max(entry['started'] for entry in pipetting), min(entry['ended'] for entry in pipetting))
+
+        state = service.call('create', key='builtin-auto-switch', recipe=builtin, actor='operator')
+        planned = next(step['device_id'] for step in state['workflow']['steps'] if step['id'] == 'plate_01.pipette')
+        alternate = 'liquid_handler_2' if planned == 'liquid_handler_1' else 'liquid_handler_1'
+        service.call('set_device_enabled', device_id=planned, enabled=False, actor='operator')
+        for _ in range(100):
+            state = service.call('tick')
+            if state['state'] == 'succeeded':
+                break
+        self.assertEqual(state['state'], 'succeeded')
+        steps = {step['id']: step for step in state['workflow']['steps']}
+        self.assertEqual(steps['plate_01.pipette']['device_id'], alternate)
+        self.assertEqual(steps['plate_01.robot_seal']['source'], alternate + '.slot1')
+        self.assertTrue(any(event['kind'] == 'auto_device_assigned' and event['subject'] == 'plate_01.pipette'
+                            for event in state['events']))
+
+        state = service.call('delete_device', device_id='liquid_handler_1', actor='operator',
+                             expected_revision=state['workcell_revision'])
+        service.call('set_device_enabled', device_id='liquid_handler_2', enabled=True, actor='operator')
+        builtin = service.call('bootstrap')['default_recipe']
+        self.assertEqual(builtin['id'], 'builtin_robot_demo')
+        preview = service.call('preview_recipe', recipe=builtin)
+        self.assertEqual({step['device_id'] for step in preview['workflow']['steps'] if step['capability'] == 'liquid.transfer'},
+                         {'liquid_handler_2'})
+
     def test_real_http_control_and_stale_version_rejection(self):
         service=self.service()
         server=create_server(service,port=0)

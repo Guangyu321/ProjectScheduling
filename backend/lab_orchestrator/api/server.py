@@ -1,14 +1,19 @@
 """Loopback-only JSON API; the frontend runs as a separate service."""
 
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import errno
 import os
 import socket
+import sqlite3
 import secrets
+from pathlib import Path
 from urllib.parse import urlsplit, unquote
 from ..persistence.storage import DatabaseInUseError
 from ..execution.controls import ConflictError
+from ..application.device_configuration import DeviceNotFoundError
 from ..application.service import PanelService, BatchNotFoundError
 from ..paths import DEFAULT_DATA_DIR
 
@@ -51,6 +56,7 @@ def create_server(service, port=8765, frontend_origins=None):
         )
     )
     token = secrets.token_urlsafe(32)
+    instance = secrets.token_urlsafe(16)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -137,7 +143,7 @@ def create_server(service, port=8765, frontend_origins=None):
             try:
                 if path == "/api/v1/bootstrap":
                     return self.send(
-                        200, {**service.call("bootstrap"), "control_token": token}
+                        200, {**service.call("bootstrap"), "control_token": token, "server_instance": instance}
                     )
                 if path == "/api/v1/state":
                     return self.send(200, service.call("state"))
@@ -147,7 +153,12 @@ def create_server(service, port=8765, frontend_origins=None):
                     return self.send(200, service.call("drivers"))
                 if path == "/api/v1/recipes":
                     return self.send(200, service.call("recipes"))
+                parts = [unquote(part) for part in path.split('/') if part]
+                if len(parts) == 4 and parts[:3] == ['api', 'v1', 'devices']:
+                    return self.send(200, service.call('device', device_id=parts[3]))
                 self.send(404, {"error": "Not found"})
+            except DeviceNotFoundError as exc:
+                self.send(404, {"error": str(exc)})
             except Exception as exc:
                 self.send(500, {"error": str(exc)})
 
@@ -182,6 +193,21 @@ def create_server(service, port=8765, frontend_origins=None):
                     if set(payload) - {"actor", "key", "scenario", "workflow", "recipe"}:
                         raise ValueError("Unsupported submission fields")
                     return self.send(201, service.call("create", **payload))
+                if len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "availability":
+                    if set(payload) != {"enabled", "actor"}:
+                        raise ValueError("Availability requires enabled and actor")
+                    return self.send(200, service.call("set_device_enabled", device_id=parts[3], **payload))
+                if parts == ['api', 'v1', 'devices']:
+                    if set(payload) != {'actor', 'expected_revision', 'device'}:
+                        raise ValueError('缺少新增设备所需字段')
+                    return self.send(201, service.call('create_device', **payload))
+                if len(parts) == 5 and parts[:3] == ['api', 'v1', 'devices'] and parts[4] in ('configuration', 'delete'):
+                    delete = parts[4] == 'delete'
+                    fields = {'actor', 'expected_revision'} | (set() if delete else {'device'})
+                    if set(payload) != fields:
+                        raise ValueError('设备配置请求字段无效')
+                    action = 'delete_device' if delete else 'update_device'
+                    return self.send(200, service.call(action, device_id=parts[3], **payload))
                 if parts == ["api", "v1", "recipes", "preview"]:
                     if set(payload) != {"recipe"}:
                         raise ValueError("Preview requires only recipe")
@@ -190,6 +216,14 @@ def create_server(service, port=8765, frontend_origins=None):
                     if set(payload) != {"recipe", "actor", "expected_version"}:
                         raise ValueError("Save requires recipe, actor and expected_version")
                     return self.send(201, service.call("save_recipe", **payload))
+                if len(parts) == 4 and parts[:3] == ["api", "v1", "recipes"] and parts[3] in ("rename", "delete"):
+                    action = parts[3]
+                    fields = {"recipe_id", "actor", "expected_version"} | (
+                        {"name"} if action == "rename" else {"version", "scope"}
+                    )
+                    if set(payload) != fields:
+                        raise ValueError("Missing or unsupported template management fields")
+                    return self.send(200, service.call(f"{action}_recipe", **payload))
                 if type(payload.get("expected_version")) is not int:
                     raise ValueError("expected_version is required")
                 if (
@@ -235,7 +269,7 @@ def create_server(service, port=8765, frontend_origins=None):
                         200, service.call("resolve", command_id=parts[3], **payload)
                     )
                 self.send(404, {"error": "Not found"})
-            except BatchNotFoundError as exc:
+            except (BatchNotFoundError, DeviceNotFoundError) as exc:
                 self.send(404, {"error": str(exc)})
             except ConflictError as exc:
                 self.send(409, {"error": str(exc)})
@@ -244,7 +278,33 @@ def create_server(service, port=8765, frontend_origins=None):
             except Exception as exc:
                 self.send(500, {"error": str(exc)})
 
-    return LocalHTTPServer(("127.0.0.1", port), Handler)
+    server = LocalHTTPServer(("127.0.0.1", port), Handler)
+    server.instance = instance
+    return server
+
+
+def matches_running_backend(database, options):
+    port = options['port']
+    if not 0 < port <= 65535:
+        return False
+    try:
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            row = db.execute("SELECT value FROM meta WHERE key='http_listener'").fetchone()
+        listener = json.loads(row[0]) if row else {}
+        if not isinstance(listener, dict) or any(listener.get(key) != value for key, value in options.items()):
+            return False
+        instance = listener.get('instance')
+        if not isinstance(instance, str) or not instance:
+            return False
+        with closing(HTTPConnection('127.0.0.1', port, timeout=2)) as connection:
+            connection.request('GET', '/api/v1/bootstrap')
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            bootstrap = json.loads(response.read(1024 * 1024))
+        return isinstance(bootstrap, dict) and bootstrap.get('server_instance') == instance
+    except (OSError, HTTPException, sqlite3.Error, ValueError):
+        return False
 
 
 def main():
@@ -253,26 +313,39 @@ def main():
     parser = argparse.ArgumentParser(description="Local laboratory simulation JSON API")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data", default=str(DEFAULT_DATA))
+    parser.add_argument("--workcell", help="Path to an extended simulation workcell JSON file")
     parser.add_argument(
         "--frontend-origin",
         action="append",
         help="Allowed frontend origin; repeat for multiple origins (default: local port 5173)",
     )
     args = parser.parse_args()
+    try:
+        origins = sorted({validate_origin(origin) for origin in
+                          (DEFAULT_FRONTEND_ORIGINS if args.frontend_origin is None else args.frontend_origin)})
+    except ValueError as exc:
+        parser.error(str(exc))
+    options = {'port': args.port, 'workcell': str(Path(args.workcell).resolve()) if args.workcell is not None else None,
+               'origins': origins}
     service = None
     server = None
     try:
         try:
-            service = PanelService(args.data)
+            service = PanelService(args.data, workcell_path=args.workcell)
         except DatabaseInUseError as exc:
+            if matches_running_backend(exc.path, options):
+                print(f"后端已在运行，继续使用 http://127.0.0.1:{args.port}/api/v1/state", flush=True)
+                return
             parser.error(
                 f"后端未启动：运行数据正由另一个后台占用：{exc.path}\n"
                 "请使用已运行的服务，或在原终端按 Ctrl+C 停止后再启动。"
                 "独立实例需要同时使用不同的 --data 和 --port。"
             )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            parser.error(f"后端未启动：工作站配置或运行数据无法加载：{exc}")
         try:
             server = create_server(
-                service, args.port, frontend_origins=args.frontend_origin
+                service, args.port, frontend_origins=origins
             )
         except OSError as exc:
             if exc.errno not in (errno.EADDRINUSE, errno.EACCES) and getattr(
@@ -283,6 +356,7 @@ def main():
                 f"后端未启动：端口 {args.port} 已被占用或被系统禁止。"
                 "请先停止已有服务，或使用 --port 指定其他端口。"
             )
+        service.call('register_listener', **{**options, 'port': server.server_address[1], 'instance': server.instance})
         print(
             f"API: http://127.0.0.1:{server.server_address[1]}/api/v1/state", flush=True
         )

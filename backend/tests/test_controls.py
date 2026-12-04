@@ -171,6 +171,10 @@ class ControlTests(unittest.TestCase):
                 INSERT INTO legacy_commands SELECT id,step_id,state,started,ended,resources,result FROM commands;
                 DROP TABLE commands;
                 ALTER TABLE legacy_commands RENAME TO commands;
+                CREATE TABLE legacy_plates (id TEXT PRIMARY KEY, location TEXT UNIQUE NOT NULL, certainty TEXT NOT NULL);
+                INSERT INTO legacy_plates SELECT id,location,certainty FROM plates ORDER BY position_order;
+                DROP TABLE plates;
+                ALTER TABLE legacy_plates RENAME TO plates;
             """)
         engine,sim=self.make({'plate_01.move_to_scan':'unknown'})
         engine.recover()

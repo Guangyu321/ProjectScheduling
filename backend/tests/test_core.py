@@ -219,6 +219,10 @@ class CoreTests(unittest.TestCase):
         flow['steps'] = [first, second]
         engine, sim = self.engine()
         engine.submit(flow, 'gripper')
+        schedule = {step['id']: step for step in engine.inspect_schedule(engine.snapshot())}
+        self.assertEqual(schedule['a_move']['reason'], 'gripper_occupied')
+        self.assertEqual(schedule['a_move']['waiting_for'], ['robot_1.slot1'])
+        self.assertEqual(schedule['z_unload_gripper']['status'], 'ready')
         engine.tick(0)
         states = {s['id']:s['state'] for s in engine.snapshot()['steps']}
         self.assertEqual(states['a_move'], 'pending')

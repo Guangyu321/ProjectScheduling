@@ -55,8 +55,8 @@ class Store:
               payload_hash TEXT NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS steps (id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id),
               body TEXT NOT NULL,state TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS plates (id TEXT PRIMARY KEY,location TEXT UNIQUE NOT NULL,
-              certainty TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS plates (id TEXT PRIMARY KEY,location TEXT NOT NULL,
+              certainty TEXT NOT NULL,position_order INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY,step_id TEXT UNIQUE NOT NULL REFERENCES steps(id),
               state TEXT NOT NULL,started REAL NOT NULL,ended REAL,resources TEXT NOT NULL,result TEXT);
             CREATE TABLE IF NOT EXISTS locks (resource TEXT PRIMARY KEY,command_id TEXT NOT NULL REFERENCES commands(id));
@@ -69,7 +69,16 @@ class Store:
             self.close(); raise
 
     def _migrate(self):
-        """Preserve v0.1 rows while allowing multiple audited attempts per step."""
+        """Preserve earlier command history and plate positions when opening a batch."""
+        plate_columns = {row[1] for row in self.db.execute('PRAGMA table_info(plates)')}
+        if 'position_order' not in plate_columns:
+            with self.transaction() as db:
+                db.execute('''CREATE TABLE plates_v2 (id TEXT PRIMARY KEY, location TEXT NOT NULL,
+                              certainty TEXT NOT NULL, position_order INTEGER NOT NULL)''')
+                db.execute('INSERT INTO plates_v2 SELECT id,location,certainty,rowid FROM plates')
+                db.execute('DROP TABLE plates')
+                db.execute('ALTER TABLE plates_v2 RENAME TO plates')
+        self.db.execute('CREATE INDEX IF NOT EXISTS plates_by_location ON plates(location,position_order)')
         columns={row[1] for row in self.db.execute('PRAGMA table_info(commands)')}
         if 'attempt' not in columns:
             self.db.execute('PRAGMA foreign_keys=OFF')
@@ -103,6 +112,11 @@ class Store:
             if self.db.in_transaction:
                 self.db.execute('ROLLBACK')
             raise
+
+    def move_plate(self, plate_id, location):
+        self.db.execute('''UPDATE plates SET position_order = CASE WHEN location=? THEN position_order
+                           ELSE (SELECT COALESCE(MAX(position_order),0)+1 FROM plates) END,
+                           location=?, certainty='known' WHERE id=?''', (location, location, plate_id))
 
     def event(self,now,kind,subject,body=None):
         self.db.execute('INSERT INTO events(utc,sim_time,kind,subject,body) VALUES(?,?,?,?,?)',

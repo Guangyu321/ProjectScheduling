@@ -7,6 +7,7 @@ from ..persistence.storage import digest,encode
 
 class Simulator:
     def __init__(self,path,faults=None):
+        self._devices={}
         self.path=Path(path).resolve()
         self.path.parent.mkdir(parents=True,exist_ok=True)
         self.faults=dict(faults or {})
@@ -29,16 +30,24 @@ class Simulator:
             return self.query(command_id,now)
         prior_attempt=self.db.execute('SELECT 1 FROM actions WHERE step_id=?',(step['id'],)).fetchone()
         fault='' if prior_attempt else self.faults.get(step['id'],'')
-        result={'simulated':True,'step_id':step['id'],'plate_id':step['plate_id']}
-        if step['kind']=='transport':
-            result['confirmed_location']=step['target']
-        elif step['capability']=='identity.scan':
-            result['barcode']=step['parameters']['expected_barcode']
-        elif step['capability']=='fluorescence.measure':
-            result.update(value=100.0,unit='SIM_AU',method_id=step['parameters']['method_id'])
+        # The compatibility entrypoint shares the device-local simulation model.
+        # Import here to avoid a cycle with DriverAdapter's legacy ledger reuse.
+        from .driver.registry import create_device_for_step
+        device=self._devices.get(step['device_id'])
+        if device is None:
+            device=create_device_for_step(step)
+            try:
+                if device.init_driver(device.device_name) is not True:
+                    raise RuntimeError('Simulated device initialization failed')
+            except BaseException:
+                device.close();raise
+            self._devices[step['device_id']]=device
+        evidence=device.simulate_task({'command_id':command_id,'device_name':step['device_id'],
+                                       'step':step,'now':now})
+        result=evidence['result']
         with self.db:
             self.db.execute('INSERT INTO actions VALUES(?,?,?,?,?,?,?)',
-              (command_id,digest(step),step['id'],now,now+step['estimated_duration_s'],fault,encode(result)))
+              (command_id,digest(step),step['id'],now,evidence['ended'],fault,encode(result)))
         if fault in ('lost_ack','unknown'):
             raise TimeoutError('Simulated acknowledgement loss')
         return {'state':'running'}
@@ -63,5 +72,7 @@ class Simulator:
         return self.db.execute('SELECT COUNT(*) FROM actions').fetchone()[0]
 
     def close(self):
+        for device in getattr(self,'_devices',{}).values():device.close()
+        self._devices={}
         if self.db is not None:
             self.db.close(); self.db=None

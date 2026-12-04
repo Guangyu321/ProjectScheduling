@@ -2,8 +2,11 @@
 import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 import threading
 import unittest
@@ -17,6 +20,9 @@ class FrontendTests(unittest.TestCase):
         self.assertTrue((ROOT/'serve.py').exists(),'Standalone frontend server must exist')
         spec=importlib.util.spec_from_file_location('frontend_server',ROOT/'serve.py')
         self.module=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.module)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.module.DIST = shutil.copytree(ROOT/'dist', Path(temporary.name)/'dist')
         self.api='http://127.0.0.1:9876'
         self.server=self.module.create_server(port=0,api_base=self.api)
         thread=threading.Thread(target=self.server.serve_forever,daemon=True);thread.start()
@@ -29,12 +35,14 @@ class FrontendTests(unittest.TestCase):
             html=response.read().decode()
             self.assertIn('text/html',response.headers['Content-Type'])
             self.assertIn(self.api,response.headers['Content-Security-Policy'])
-            self.assertLess(html.index('/config.js'),html.index('/app.js'))
-        with urlopen(self.base+'/config.js') as response:
-            script=response.read().decode()
-            config=json.loads(script.removeprefix('window.LAB_CONFIG = ').strip().removesuffix(';'))
+            self.assertIn('<div id="app"></div>', html)
+        with urlopen(self.base+'/config.json') as response:
+            config=json.load(response)
             self.assertEqual(config['apiBase'],self.api)
-        for asset,mime in (('/app.js','text/javascript'),('/composer.js','text/javascript'),('/composer.css','text/css')):
+        assets = [(resource, 'text/javascript' if resource.endswith('.js') else 'text/css')
+                  for resource in re.findall(r'(?:src|href)="(/[^"\s]+\.(?:js|css))"', html)]
+        self.assertTrue(any(asset.startswith('/assets/') and mime == 'text/javascript' for asset, mime in assets))
+        for asset, mime in assets:
             with self.subTest(asset=asset), urlopen(self.base+asset) as response:
                 self.assertEqual(response.status,200)
                 self.assertIn(mime,response.headers['Content-Type'])
@@ -48,6 +56,16 @@ class FrontendTests(unittest.TestCase):
             urlopen(Request(self.base+'/',headers={'Host':'untrusted.example'}))
         self.assertEqual(wrong_host.exception.code,403)
 
+    def test_rebuild_serves_the_new_bundle_without_restarting_the_server(self):
+        app_bundle = self.module.DIST/'assets'/'index-rebuilt.js'
+        app_bundle.write_text('export const ready = true;', encoding='utf-8')
+        (self.module.DIST/'index.html').write_text('<script type="module" src="/assets/index-rebuilt.js"></script>', encoding='utf-8')
+        with urlopen(self.base+'/') as response:
+            self.assertIn(b'/assets/index-rebuilt.js', response.read())
+        with urlopen(self.base+'/assets/index-rebuilt.js') as response:
+            self.assertEqual(response.read(), b'export const ready = true;')
+            self.assertIn('text/javascript', response.headers['Content-Type'])
+
     def test_duplicate_frontend_start_reports_occupied_port_without_traceback(self):
         result=subprocess.run([sys.executable,str(ROOT/'serve.py'),'--port',str(self.server.server_address[1])],
             capture_output=True,text=True,encoding='utf-8',timeout=15,
@@ -57,6 +75,15 @@ class FrontendTests(unittest.TestCase):
         self.assertIn('端口',result.stderr)
         self.assertIn(str(self.server.server_address[1]),result.stderr)
         with urlopen(self.base+'/') as response:self.assertEqual(response.status,200)
+
+    def test_duplicate_frontend_start_reuses_existing_page_with_matching_api(self):
+        result = subprocess.run([sys.executable, str(ROOT/'serve.py'), '--port', str(self.server.server_address[1]),
+                                 '--api-base', self.api], capture_output=True, text=True, encoding='utf-8', timeout=15,
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('前端已在运行', result.stdout)
+        with urlopen(self.base+'/config.json') as response:
+            self.assertEqual(json.load(response)['apiBase'], self.api)
 
     def test_invalid_api_configuration_is_rejected(self):
         for address in ('javascript:alert(1)','http://user:secret@localhost:8765','http://localhost:8765/api',

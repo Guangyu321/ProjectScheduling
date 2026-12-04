@@ -6,3 +6,9 @@ tests/*
 docs/*
 venv/*
 .venv/
+frontend/node_modules/
+frontend/dist/
+new-chat-1/*
+
+frontend/tests/*
+backend/tests/*

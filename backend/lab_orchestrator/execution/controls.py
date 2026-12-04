@@ -111,8 +111,7 @@ class Controls:
             required_location=(step['target'] if decision=='completed' else step['source']) if step['kind']=='transport' else step['location']
             if evidence.get('plate_id')!=step['plate_id'] or evidence.get('location')!=required_location:
                 raise ValueError('Plate identity or observed location does not match this decision')
-            occupancy=db.execute('SELECT id FROM plates WHERE location=?',(required_location,)).fetchone()
-            if occupancy and occupancy['id']!=step['plate_id']:
+            if not self._position_has_capacity(db, required_location, step['plate_id']):
                 raise ConflictError('The observed location is occupied by another plate')
             if decision=='completed':
                 result=evidence.get('result',{})
@@ -137,7 +136,7 @@ class Controls:
                            (self.now,encode({'manual_observation':True,'outcome':'not_started'}),command_id))
                 next_state='cancelled' if self.store.meta('control_intent')=='cancel' else 'pending'
                 db.execute('UPDATE steps SET state=? WHERE id=?',(next_state,step['id']))
-                db.execute('UPDATE plates SET location=?,certainty=? WHERE id=?',(required_location,'known',step['plate_id']))
+                self.store.move_plate(step['plate_id'], required_location)
                 db.execute('DELETE FROM locks WHERE command_id=?',(command_id,))
                 db.execute("UPDATE alarms SET state='resolved' WHERE command_id=?",(command_id,))
             db.execute("UPDATE recovery_cases SET state='resolved',decision=?,actor=?,reason=?,evidence=? WHERE command_id=?",

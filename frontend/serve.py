@@ -1,14 +1,17 @@
 """Independent local static frontend server; no backend imports or data access."""
 
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import errno
 import os
+import re
 import socket
 from pathlib import Path
 from urllib.parse import urlsplit
 
-PUBLIC = Path(__file__).resolve().parent / "public"
+DIST = Path(__file__).resolve().parent / "dist"
 DEFAULT_API = "http://127.0.0.1:8765"
 
 
@@ -44,6 +47,16 @@ class LocalHTTPServer(ThreadingHTTPServer):
 
 def create_server(port=5173, api_base=DEFAULT_API):
     api_base = validate_api_base(api_base)
+    if not (DIST / "index.html").is_file():
+        raise FileNotFoundError("Vue 构建文件不存在，请在 frontend 目录先运行 npm run build。")
+    files = {
+        "/": (DIST / "index.html", "text/html; charset=utf-8"),
+        "/index.html": (DIST / "index.html", "text/html; charset=utf-8"),
+        "/style.css": (DIST / "style.css", "text/css; charset=utf-8"),
+        "/composer.css": (DIST / "composer.css", "text/css; charset=utf-8"),
+    }
+    asset_dir = DIST.resolve() / "assets"
+    asset_types = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -60,7 +73,7 @@ def create_server(port=5173, api_base=DEFAULT_API):
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                f"img-src 'self' data:; connect-src {api_base}; frame-ancestors 'none'; base-uri 'self'",
+                f"img-src 'self' data:; connect-src 'self' {api_base}; frame-ancestors 'none'; base-uri 'self'",
             )
             self.end_headers()
             if self.command != "HEAD":
@@ -77,33 +90,52 @@ def create_server(port=5173, api_base=DEFAULT_API):
             ):
                 return self.send(403, "Invalid local host")
             path = urlsplit(self.path).path
-            if path == "/config.js":
+            if path == "/config.json":
                 return self.send(
                     200,
-                    "window.LAB_CONFIG = " + json.dumps({"apiBase": api_base}) + ";",
-                    "text/javascript; charset=utf-8",
+                    json.dumps({"apiBase": api_base}),
+                    "application/json; charset=utf-8",
                 )
             if path == "/favicon.ico":
                 return self.send(204, b"", "image/x-icon")
-            files = {
-                "/": ("index.html", "text/html; charset=utf-8"),
-                "/index.html": ("index.html", "text/html; charset=utf-8"),
-                "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                "/composer.js": ("composer.js", "text/javascript; charset=utf-8"),
-                "/composer.css": ("composer.css", "text/css; charset=utf-8"),
-                "/style.css": ("style.css", "text/css; charset=utf-8"),
-            }
-            if path not in files:
-                return self.send(404, "Not found")
-            filename, mime = files[path]
             try:
-                self.send(200, (PUBLIC / filename).read_bytes(), mime)
+                if path in files:
+                    filename, mime = files[path]
+                else:
+                    asset = re.fullmatch(r"/assets/([A-Za-z0-9_.-]+\.(js|css))", path)
+                    if not asset:
+                        return self.send(404, "Not found")
+                    filename = (asset_dir / asset[1]).resolve()
+                    if filename.parent != asset_dir:
+                        return self.send(404, "Not found")
+                    mime = asset_types[asset[2]]
+                content = filename.read_bytes()
+            except FileNotFoundError:
+                return self.send(404, "Not found")
             except OSError:
-                self.send(500, "Frontend asset unavailable")
+                return self.send(500, "Frontend asset unavailable")
+            self.send(200, content, mime)
 
         do_HEAD = do_GET
 
     return LocalHTTPServer(("127.0.0.1", port), Handler)
+
+
+def matches_running_frontend(port, api_base):
+    if not 0 < port <= 65535:
+        return False
+    try:
+        index = (DIST / 'index.html').read_bytes()
+        with closing(HTTPConnection('127.0.0.1', port, timeout=2)) as connection:
+            connection.request('GET', '/config.json')
+            response = connection.getresponse()
+            if response.status != 200 or json.loads(response.read(4096)) != {'apiBase': api_base}:
+                return False
+            connection.request('GET', '/')
+            response = connection.getresponse()
+            return response.status == 200 and response.read(len(index) + 1) == index
+    except (OSError, HTTPException, ValueError):
+        return False
 
 
 def main():
@@ -114,19 +146,28 @@ def main():
     parser.add_argument("--api-base", default=DEFAULT_API)
     args = parser.parse_args()
     try:
-        server = create_server(args.port, args.api_base)
+        api_base = validate_api_base(args.api_base)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        server = create_server(args.port, api_base)
+    except FileNotFoundError as exc:
+        parser.error(str(exc))
     except OSError as exc:
         if exc.errno not in (errno.EADDRINUSE, errno.EACCES) and getattr(
             exc, "winerror", None
         ) not in (10013, 10048):
             raise
+        if matches_running_frontend(args.port, api_base):
+            print(f"前端已在运行，继续使用 http://127.0.0.1:{args.port}/", flush=True)
+            return
         parser.error(
             f"前端未启动：端口 {args.port} 已被占用或被系统禁止。"
             "请使用已运行的页面，或在原终端按 Ctrl+C 停止后再启动。"
             "也可使用 --port 指定其他端口，并同步后端 --frontend-origin。"
         )
     print(f"Frontend: http://127.0.0.1:{server.server_address[1]}", flush=True)
-    print(f"API: {validate_api_base(args.api_base)}", flush=True)
+    print(f"API: {api_base}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

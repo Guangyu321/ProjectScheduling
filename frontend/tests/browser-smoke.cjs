@@ -11,8 +11,9 @@ const assert=require('node:assert/strict');
  try{
   await page.goto(process.env.CONSOLE_URL||'http://127.0.0.1:5173');
   await page.waitForFunction(()=>document.getElementById('connection').textContent==='已连接');
-  assert.equal(await page.evaluate(()=>new URL(window.LAB_CONFIG.apiBase).origin!==location.origin),true,'Frontend and API must have distinct origins');
-  const previousHistory=await page.evaluate(async()=>{const r=await fetch(window.LAB_CONFIG.apiBase+'/api/v1/history');return (await r.json()).length;});
+  const apiBase=await page.evaluate(async()=>(await (await fetch('/config.json')).json()).apiBase);
+  assert.notEqual(new URL(apiBase).origin,new URL(page.url()).origin,'Frontend and API must have distinct origins');
+  const previousHistory=(await (await fetch(apiBase+'/api/v1/history')).json()).length;
   await page.screenshot({path:path.join(out,'01-empty.png'),fullPage:true});
   assert.ok(['未开始','已完成','已取消'].includes(await page.locator('#stat-state').innerText()));
   await page.locator('#new-run').click();
