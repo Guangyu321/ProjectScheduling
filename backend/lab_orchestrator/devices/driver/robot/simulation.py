@@ -7,5 +7,8 @@ JSON object; result['data'] is the payload available to the next debug step.
 
 class RobotSimulation:
     def simulate_transport(self, params):
-        target = params['step']['target']
-        return {'confirmed_location': target, 'data': {**params['input_data'], 'location': target}}
+        target = params["step"]["target"]
+        return {
+            "confirmed_location": target,
+            "data": {**params["input_data"], "location": target},
+        }

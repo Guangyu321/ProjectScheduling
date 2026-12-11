@@ -40,7 +40,7 @@ backend/
       service.py                请求队列、批次管理、模板管理、自动推进
       station.py                工作站、当前批次和调度状态的读取视图
     workflows/
-      recipes.py                配方编译、设备匹配、转运生成、模拟预演
+      recipes.py                配方编译、设备匹配、板位校验、模拟预演
       validation.py             工作站校验、依赖拓扑、板位与资源约束
     execution/
       scheduler.py              依赖、设备、资源和板位的放行判断

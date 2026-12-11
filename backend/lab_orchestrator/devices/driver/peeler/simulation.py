@@ -7,5 +7,8 @@ JSON object; result['data'] is the payload available to the next debug step.
 
 class PeelerSimulation:
     def simulate_peel(self, params):
-        return {'operation': 'peel', 'parameters': params['step']['parameters'],
-                'data': {**params['input_data'], 'sealed': False}}
+        return {
+            "operation": "peel",
+            "parameters": params["step"]["parameters"],
+            "data": {**params["input_data"], "sealed": False},
+        }
