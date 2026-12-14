@@ -19,7 +19,6 @@
 .flow-status.modified { background: #fff3db; color: #855909; }
 .flow-feedback { margin: 0 0 10px; color: var(--flow-muted); font-size: 12px; overflow-wrap: anywhere; }
 .flow-feedback.error { color: #a25031; }
-.flow-feedback.success { color: #23796f; }
 
 .flow-settings-panel {
     display: grid;
@@ -76,6 +75,12 @@
 }
 .flow-node-list button[draggable="true"] { cursor: grab; }
 .flow-node-list button:hover:not(:disabled) { border-color: var(--flow-accent); }
+.flow-node-list button[aria-pressed="true"] { border-color: var(--flow-accent); background: #e9f7f8; }
+.flow-action-name { min-width: 0; overflow-wrap: anywhere; }
+.flow-add-action {
+    width: 100%; min-height: 42px; margin-top: 8px; padding: 0;
+    border-color: var(--flow-border); color: #237582; font-size: 22px; line-height: 1;
+}
 .flow-icon {
     display: inline-grid;
     place-items: center;
@@ -132,6 +137,7 @@
 .flow-property-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 10px; }
 .flow-property-body button { padding: 4px 7px; font-size: 11px; }
 .flow-fields { display: grid; gap: 9px; min-width: 0; }
+.flow-node-fields { margin: 0; padding: 0; border: 0; }
 .flow-fields label { display: grid; gap: 4px; min-width: 0; color: #526b82; font-size: 12px; }
 .flow-fields input, .flow-fields select { width: 100%; min-width: 0; padding: 6px 8px; border-color: var(--flow-border); font-size: 12px; }
 .flow-plate-settings summary { cursor: pointer; color: #24737b; font-size: 14px; font-weight: 650; }

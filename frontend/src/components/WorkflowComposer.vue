@@ -1,15 +1,17 @@
 <script setup>
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { request } from '../api.js';
-import { deviceLabels, downloadJson, stateLabel } from '../labels.js';
+import { deviceLabels, downloadJson } from '../labels.js';
 import { appearance, closingControls, comparisons, conditionFields, controlLabel, controls, createControl, endId, loopControls, paletteDragType, startId } from '../flow-steps.js';
 import PreviewTimeline from './PreviewTimeline.vue';
 import SamplePlateEditor from './SamplePlateEditor.vue';
+import WorkflowActionFields from './WorkflowActionFields.vue';
 import WorkflowStepList from './WorkflowStepList.vue';
 
 const props = defineProps({ bootstrap: Object, devices: Array, actor: Function, notify: Function, showSettings: Boolean });
 const emit = defineEmits(['ready', 'open-run', 'navigate']);
 const key = 'labflow.recipe-draft.v1';
+const actionLibraryKey = 'labflow.custom-actions.v1';
 const draft = ref(null);
 const baseVersion = ref(0);
 const dirty = ref(false);
@@ -17,9 +19,20 @@ const working = ref(false);
 const records = shallowRef([]);
 const selected = ref('');
 const preview = shallowRef(null);
-const previewStatus = ref({ text: '编辑完成后，先预演检查流程。', style: 'muted' });
+const previewSummary = computed(() => {
+    const summary = preview.value?.summary;
+    if (!summary) return '';
+    const processes = summary.processes ?? summary.steps - summary.transports;
+    const duration = Number(summary.duration_s.toFixed(2));
+    return `预演通过：${summary.plates} 块板，共 ${summary.steps} 个执行步骤（设备 ${processes}，转运 ${summary.transports}），预计 ${duration} 秒。`;
+});
 const fileInput = ref(null);
 const stepList = ref(null);
+const manualActionDialog = ref(null);
+const manualAction = ref(null);
+const manualActionError = ref('');
+const savingAction = ref(false);
+const customActions = shallowRef(readCustomActions());
 const previewDialog = ref(null);
 const clearDialog = ref(null);
 const templateDialog = ref(null);
@@ -28,10 +41,10 @@ const templateName = ref('');
 const deleteScope = ref('version');
 const templateError = ref('');
 const selectedNode = ref(null);
+const selectedPaletteKey = ref(null);
 const search = ref('');
 const cell = computed(() => props.bootstrap?.workcell);
 const deviceLabel = computed(() => deviceLabels(cell.value?.devices));
-const devicesById = computed(() => new Map(cell.value?.devices.map(device => [device.id, device])));
 const catalog = computed(() => props.bootstrap?.operation_catalog ?? []);
 const locations = computed(() => cell.value?.locations.filter(location =>
     cell.value.transport.reachable_locations.includes(location.id)) ?? []);
@@ -49,41 +62,31 @@ const selectedTemplate = computed(() => records.value.find(record => recordKey(r
 const templateTitles = { rename: '重命名模板', copy: '保存模板副本', delete: '删除模板' };
 const operation = capability => catalog.value.find(item => item.capability === capability);
 const label = capability => operation(capability)?.label || capability;
-const stepLabel = item => item.control ? controlLabel(item.control) : label(item.capability);
+const stepLabel = item => item.control ? controlLabel(item.control) : item.name?.trim() || label(item.capability) || '未命名动作';
 const selectedIndex = computed(() => draft.value?.operations.findIndex(item => item.id === selectedNode.value) ?? -1);
-const selectedOperation = computed(() => draft.value?.operations[selectedIndex.value]);
-const selectedDeviceIds = computed(() => operation(selectedOperation.value?.capability)?.devices ?? []);
-const deviceStatuses = computed(() => new Map(props.devices?.map(device => [device.id, device.status])));
-function unavailableReason(id) {
-    const status = deviceStatuses.value.get(id);
-    return !status || ['idle', 'busy'].includes(status) ? '' : status === 'disabled' ? '已下线' : stateLabel(status);
-}
-const operationSlots = computed(() => {
-    const deviceId = selectedOperation.value?.device_id;
-    return cell.value?.locations.filter(location => selectedDeviceIds.value.includes(location.device_id) &&
-        (!deviceId || location.device_id === deviceId));
-});
-const autoMatchDeviceIds = computed(() => {
-    const location = selectedOperation.value?.location;
-    const owner = cell.value?.locations.find(slot => slot.id === location)?.device_id;
-    return selectedDeviceIds.value.filter(id => (!location || id === owner) && !unavailableReason(id));
-});
+const palettePreview = computed(() => selectedPaletteKey.value ? createStep(selectedPaletteKey.value, selectedPaletteKey.value) : null);
+const selectedOperation = computed(() => draft.value?.operations[selectedIndex.value] ?? palettePreview.value);
 const visibleCatalog = computed(() => {
     const filter = search.value.trim().toLowerCase();
     return catalog.value.filter(entry => [entry.label, entry.capability, ...entry.devices.map(deviceLabel.value)]
         .some(value => value.toLowerCase().includes(filter)));
 });
 const visibleControls = computed(() => controls.filter(item => item.label.toLowerCase().includes(search.value.trim().toLowerCase())));
+const visibleCustomActions = computed(() => {
+    const filter = search.value.trim().toLowerCase();
+    return customActions.value.filter(action => [action.name, label(action.capability)]
+        .some(value => value.toLowerCase().includes(filter)));
+});
 const controlNodes = [{ id: startId, label: '开始', letter: 'S', color: 'start' }, { id: endId, label: '结束', letter: 'E', color: 'end' }];
 
-function deviceInstanceLabel(id) {
-    const device = devicesById.value.get(id);
-    if (!device?.display_name) return id;
-    const suffix = `-${device.number}`;
-    const name = device.display_name.endsWith(suffix)
-        ? device.display_name.slice(0, -suffix.length) + device.number
-        : device.display_name;
-    return `${name}（${id}）`;
+function readCustomActions() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(actionLibraryKey));
+        return Array.isArray(saved) ? saved.filter(item => item?.custom === true &&
+            typeof item.id === 'string' && typeof item.name === 'string' && typeof item.capability === 'string') : [];
+    } catch {
+        return [];
+    }
 }
 
 function persist() {
@@ -91,25 +94,20 @@ function persist() {
     catch { /* Saved templates remain available. */ }
 }
 
-function clearPreview(text) {
-    preview.value = null;
-    previewStatus.value = { text, style: 'muted' };
-}
-
 function adopt(recipe, version = 0, modified = true) {
     draft.value = copy(recipe);
     baseVersion.value = version;
     dirty.value = modified;
-    selectedNode.value = null;
+    selectNode(null);
     stepList.value?.reveal(startId);
     persist();
-    clearPreview('编辑完成后，先预演检查流程。');
+    preview.value = null;
 }
 
 function changed() {
     dirty.value = true;
     persist();
-    clearPreview('流程已修改，请重新预演。');
+    preview.value = null;
 }
 
 function latestTemplate(id) {
@@ -160,7 +158,6 @@ async function perform(action, onError) {
     working.value = true;
     try { await action(); }
     catch (error) {
-        previewStatus.value = { text: error.message, style: 'error' };
         props.notify(error.message, true);
         await onError?.(error);
     } finally { working.value = false; }
@@ -173,26 +170,105 @@ function startPaletteDrag(event, item) {
 }
 
 function selectNode(id) {
+    selectedPaletteKey.value = null;
     selectedNode.value = id;
 }
 
-function addOperation(key, index = draft.value.operations.length) {
-    const list = draft.value.operations;
-    const control = controls.find(item => item.id === key);
-    if (list.length >= 100 || (!control && list.filter(item => !item.control).length >= 50)) {
-        return props.notify('每个流程最多 100 个节点、50 个设备步骤。', true);
+function previewPaletteNode(key) {
+    selectedNode.value = null;
+    selectedPaletteKey.value = key;
+}
+
+async function openManualAction() {
+    manualAction.value = { id: freshId('action'), name: '', custom: true, capability: '' };
+    manualActionError.value = '';
+    await nextTick();
+    manualActionDialog.value.showModal();
+}
+
+function closeManualAction() {
+    manualAction.value = null;
+    manualActionDialog.value.close();
+}
+
+function updateManualAction(fields) {
+    Object.assign(manualAction.value, fields);
+    manualActionError.value = '';
+}
+
+function bindManualAction(capability) {
+    const configured = configureCustomAction(manualAction.value, capability);
+    if (configured) manualAction.value = configured;
+    manualActionError.value = '';
+}
+
+async function saveManualAction() {
+    if (savingAction.value) return;
+    const step = { ...manualAction.value, name: manualAction.value.name.trim() };
+    savingAction.value = true;
+    manualActionError.value = '';
+    try {
+        const result = await request('/api/v1/recipes/validate-action', { step });
+        const nextActions = [...customActions.value, result.step];
+        try { localStorage.setItem(actionLibraryKey, JSON.stringify(nextActions)); }
+        catch { throw new Error('无法保存到本机动作库，请检查浏览器存储空间。'); }
+        customActions.value = nextActions;
+        search.value = '';
+        previewPaletteNode(result.step.id);
+        closeManualAction();
+        await nextTick();
+        document.getElementById(result.step.id)?.focus();
+    } catch (error) {
+        manualActionError.value = error.message;
+    } finally {
+        savingAction.value = false;
     }
+}
+
+function createStep(key, id) {
+    if (controls.some(item => item.id === key)) return createControl(id, key);
+    const customAction = customActions.value.find(action => action.id === key);
+    if (customAction) return { ...copy(customAction), id };
     const entry = operation(key);
-    if (!control && !entry) return;
-    const id = freshId('step');
-    const row = control ? createControl(id, key) : {
+    if (!entry) return null;
+    return {
         id, capability: key, estimated_duration_s: entry.estimated_duration_s, timeout_s: entry.timeout_s,
         ...(key === 'plate.transport' ? { device_id: entry.devices[0], source: '', target: '' } : { method_id: entry.method_id })
     };
-    list.splice(index, 0, row);
-    selectNode(id);
+}
+
+function configureCustomAction(action, capability) {
+    const { id, name, enabled = true } = action;
+    const defaults = capability ? createStep(capability, id) : { id, capability: '' };
+    return defaults ? { ...defaults, name, enabled, custom: true } : null;
+}
+
+function bindCustomAction(capability) {
+    const configured = configureCustomAction(selectedOperation.value, capability);
+    if (!configured) return;
+    draft.value.operations[selectedIndex.value] = configured;
     changed();
-    stepList.value?.reveal(id);
+}
+
+function updateAction(fields) {
+    Object.assign(selectedOperation.value, fields);
+    changed();
+}
+
+function addOperation(key, index = draft.value.operations.length) {
+    const row = createStep(key, freshId('step'));
+    if (row) insertStep(row, index);
+}
+
+function insertStep(row, index) {
+    const list = draft.value.operations;
+    if (list.length >= 100 || (!row.control && list.filter(item => !item.control).length >= 50)) {
+        return props.notify('每个流程最多 100 个节点、50 个设备步骤。', true);
+    }
+    list.splice(index, 0, row);
+    selectNode(row.id);
+    changed();
+    stepList.value?.reveal(row.id);
 }
 
 function reorder(id, target) {
@@ -308,29 +384,19 @@ function savedAt(record) {
 
 function clearSteps() {
     draft.value.operations = [];
-    selectedNode.value = null;
+    selectNode(null);
     changed();
     clearDialog.value.close();
 }
 
-function showPreview(report) {
-    preview.value = report;
-    const summary = report.summary;
-    previewStatus.value = {
-        text: `预演通过：${summary.plates} 块板，共 ${summary.steps} 个执行步骤（设备 ${summary.processes ?? summary.steps - summary.transports}，转运 ${summary.transports}），预计 ${Number(summary.duration_s.toFixed(2))} 秒。`,
-        style: 'success'
-    };
-}
-
 function previewDraft(showTimeline = true) {
     return perform(async () => {
-        clearPreview(showTimeline ? '正在预演…' : '正在校验…');
-        showPreview(await request('/api/v1/recipes/preview', { recipe: copy(draft.value) }));
+        preview.value = null;
+        preview.value = await request('/api/v1/recipes/preview', { recipe: copy(draft.value) });
+        props.notify(showTimeline ? previewSummary.value : '校验通过，可保存或运行流程。');
         if (showTimeline) {
             await nextTick();
             previewDialog.value.showModal();
-        } else {
-            previewStatus.value = { text: '校验通过，可保存或运行流程。', style: 'success' };
         }
     });
 }
@@ -362,7 +428,8 @@ function importRecipe(event) {
         const data = JSON.parse(await file.text());
         const report = await request('/api/v1/recipes/preview', { recipe: data });
         adopt({ ...data, id: freshId('recipe'), version: 1 });
-        showPreview(report);
+        preview.value = report;
+        props.notify(previewSummary.value);
         props.notify('流程已导入为新草稿，可以修改或保存为模板。');
     });
 }
@@ -409,8 +476,6 @@ defineExpose({ runOptions });
                     <input id="recipe-file" ref="fileInput" type="file" accept=".json,application/json" hidden @change="importRecipe">
                 </div>
             </div>
-            <p v-if="previewStatus.style !== 'muted' || working" id="preview-status" role="status" class="flow-feedback" :class="previewStatus.style">{{ previewStatus.text }}</p>
-
             <section v-show="showSettings" id="flow-settings-panel" class="flow-settings-panel"
                 aria-labelledby="page-name" @keydown.esc.prevent="emit('navigate', 'composer')">
                 <div class="flow-settings-form">
@@ -453,33 +518,48 @@ defineExpose({ runOptions });
                             <span class="flow-icon" :class="'flow-icon-' + node.color" aria-hidden="true">{{ node.letter }}</span>{{ node.label }}
                         </button>
                         <button v-for="node in visibleControls" :key="node.id" type="button" draggable="true"
-                            :data-add-control="node.id" @dragstart="startPaletteDrag($event, node.id)"
-                            @dragend="stepList.clearDrop()" @click="addOperation(node.id)">
+                            :data-add-control="node.id" :aria-pressed="selectedPaletteKey === node.id" @dragstart="startPaletteDrag($event, node.id)"
+                            @dragend="stepList.clearDrop()" @click="previewPaletteNode(node.id)" @dblclick="addOperation(node.id)">
                             <span class="flow-icon flow-icon-control" aria-hidden="true">{{ node.letter }}</span>{{ node.label }}
                         </button>
                     </div>
                     <h3>设备操作</h3>
                     <div id="operation-library" class="flow-node-list">
                         <button v-for="entry in visibleCatalog" :key="entry.capability" type="button" draggable="true"
-                            :data-add-capability="entry.capability" @dragstart="startPaletteDrag($event, entry.capability)" @dragend="stepList.clearDrop()"
-                            @click="addOperation(entry.capability)">
+                            :data-add-capability="entry.capability" :aria-pressed="selectedPaletteKey === entry.capability"
+                            @dragstart="startPaletteDrag($event, entry.capability)" @dragend="stepList.clearDrop()"
+                            @click="previewPaletteNode(entry.capability)" @dblclick="addOperation(entry.capability)">
                             <span class="flow-icon" :class="'flow-icon-' + appearance(entry.capability)[1]" aria-hidden="true">{{ appearance(entry.capability)[0] }}</span>{{ entry.label }}
                         </button>
                         <p v-if="!visibleCatalog.length" class="muted">没有匹配的节点</p>
                     </div>
+                    <template v-if="customActions.length">
+                        <h3>自定义动作</h3>
+                        <div class="flow-node-list">
+                            <button v-for="action in visibleCustomActions" :id="action.id" :key="action.id" type="button" draggable="true"
+                                :aria-pressed="selectedPaletteKey === action.id" @click="previewPaletteNode(action.id)"
+                                @dblclick="addOperation(action.id)" @dragstart="startPaletteDrag($event, action.id)" @dragend="stepList.clearDrop()">
+                                <span class="flow-icon" :class="'flow-icon-' + appearance(action.capability)[1]" aria-hidden="true">{{ appearance(action.capability)[0] }}</span>
+                                <span class="flow-action-name">{{ action.name }}</span>
+                            </button>
+                        </div>
+                    </template>
+                    <button type="button" class="flow-add-action" aria-label="手动添加动作" title="手动添加动作"
+                        @click="openManualAction"><span aria-hidden="true">＋</span></button>
                 </aside>
 
                 <WorkflowStepList ref="stepList" :operations="draft.operations" :selected="selectedNode" :working="working"
-                    :operation-label="label" :device-label="deviceLabel" @select="selectNode" @add="addOperation" @reorder="reorder" @action="editOperation" />
+                    :step-label="stepLabel" :device-label="deviceLabel" @select="selectNode" @add="addOperation" @reorder="reorder" @action="editOperation" />
 
                 <aside id="flow-properties" class="flow-properties" aria-labelledby="flow-node-properties">
                     <h2 id="flow-node-properties" class="flow-property-title">节点属性</h2>
                     <div class="flow-property-body">
                         <template v-if="selectedOperation">
                             <h3>{{ stepLabel(selectedOperation) }}</h3>
-                            <p class="flow-step-reference">第 {{ selectedIndex + 1 }} 步 · {{ selectedOperation.id }}</p>
+                            <p v-if="palettePreview" class="flow-step-reference">节点预览 · 双击或拖入执行步骤后可编辑</p>
+                            <p v-else class="flow-step-reference">第 {{ selectedIndex + 1 }} 步 · {{ selectedOperation.id }}</p>
                             <p v-if="selectedOperation.enabled === false" class="flow-property-hint">此节点已禁用。</p>
-                            <div v-if="selectedOperation.control" :key="selectedOperation.id" class="flow-fields">
+                            <fieldset v-if="selectedOperation.control" :key="selectedOperation.id" class="flow-fields flow-node-fields" :disabled="Boolean(palettePreview)">
                                 <template v-if="selectedOperation.condition">
                                     <label>条件来源<select :value="selectedOperation.condition.field" data-control-field="field"
                                         @change="setConditionField(selectedOperation, $event.target.value)">
@@ -496,47 +576,10 @@ defineExpose({ runOptions });
                                     <p class="flow-property-hint">{{ selectedOperation.control === 'while' ? '每轮执行前检查条件。' : '先执行一次，再检查是否继续。' }}轮次从 1 开始。</p>
                                 </template>
                                 <p v-else-if="closingControls.has(selectedOperation.control)" class="flow-property-hint">此节点标记控制块的结束位置。</p>
-                            </div>
-                            <div v-else :key="selectedOperation.id + '-device'" class="flow-fields">
-                                <label>所属设备<select :value="selectedOperation.device_id || ''" data-op-field="device_id"
-                                    :aria-describedby="!selectedOperation.device_id ? 'node-device-candidates' : undefined"
-                                    @change="selectedOperation.device_id = $event.target.value; if (selectedOperation.capability !== 'plate.transport') selectedOperation.location = ''; changed()">
-                                    <option value="">{{ selectedOperation.capability === 'plate.transport' ? '工作站默认机械臂' : '按能力自动匹配' }}</option>
-                                    <option v-for="id in selectedDeviceIds" :key="id" :value="id" :disabled="Boolean(unavailableReason(id))">
-                                        {{ deviceInstanceLabel(id) }}{{ unavailableReason(id) ? ' · ' + unavailableReason(id) : '' }}
-                                    </option>
-                                    <option v-if="selectedOperation.device_id && !selectedDeviceIds.includes(selectedOperation.device_id)"
-                                        :value="selectedOperation.device_id" disabled>{{ deviceInstanceLabel(selectedOperation.device_id) }}（当前不可选）</option>
-                                </select></label>
-                                <p v-if="!selectedOperation.device_id" id="node-device-candidates" class="flow-property-hint">
-                                    {{ autoMatchDeviceIds.length ? '可匹配设备 ' + autoMatchDeviceIds.map(deviceInstanceLabel).join('、') : '当前配置没有可匹配的设备' }}
-                                </p>
-                                <template v-if="selectedOperation.capability === 'plate.transport'">
-                                    <label>源板位<select :value="selectedOperation.source || ''" data-op-field="source"
-                                        @change="selectedOperation.source = $event.target.value; changed()">
-                                        <option value="">使用样品板当前板位</option>
-                                        <option v-for="slot in locations" :key="slot.id" :value="slot.id">{{ slot.id }}</option>
-                                    </select></label>
-                                    <label>目标板位<select :value="selectedOperation.target || ''" data-op-field="target"
-                                        @change="selectedOperation.target = $event.target.value; changed()">
-                                        <option value="" disabled>请选择目标板位</option>
-                                        <option value="$next">下一设备的板位（按能力匹配）</option>
-                                        <option value="$final">样品板的最终板位</option>
-                                        <option v-for="slot in locations" :key="slot.id" :value="slot.id">{{ slot.id }}</option>
-                                    </select></label>
-                                </template>
-                                <template v-else>
-                                    <label>操作板位<select :value="selectedOperation.location || ''" data-op-field="location"
-                                        @change="selectedOperation.location = $event.target.value; changed()">
-                                        <option value="">自动选择兼容板位</option>
-                                        <option v-for="slot in operationSlots" :key="slot.id" :value="slot.id">{{ slot.id }}</option>
-                                    </select></label>
-                                    <p v-if="selectedOperation.capability === 'identity.scan'" class="muted">身份核对使用每块样品板的条码。</p>
-                                    <label v-else>实验方法标识<input v-model="selectedOperation.method_id" data-op-field="method_id" maxlength="200" @input="changed"></label>
-                                </template>
-                                <label>预计时长（秒）<input v-model.number="selectedOperation.estimated_duration_s" data-op-field="estimated_duration_s" type="number" min="0.01" max="86400" step="any" @input="changed"></label>
-                                <label>超时时间（秒）<input v-model.number="selectedOperation.timeout_s" data-op-field="timeout_s" type="number" min="0.01" max="86400" step="any" @input="changed"></label>
-                            </div>
+                            </fieldset>
+                            <WorkflowActionFields v-else :key="selectedOperation.id" :action="selectedOperation"
+                                :catalog="catalog" :workcell="cell" :devices="devices" :locations="locations"
+                                :disabled="Boolean(palettePreview)" @change="updateAction" @bind="bindCustomAction" />
                         </template>
                         <template v-else-if="selectedNode">
                             <h3>{{ selectedNode === startId ? '开始' : '结束' }}</h3>
@@ -548,9 +591,21 @@ defineExpose({ runOptions });
                 </aside>
             </div>
 
+            <dialog ref="manualActionDialog" aria-labelledby="manual-action-title" @cancel.prevent="!savingAction && closeManualAction()">
+                <form v-if="manualAction" novalidate @submit.prevent="saveManualAction">
+                    <h2 id="manual-action-title">手动添加动作</h2>
+                    <WorkflowActionFields :action="manualAction" :catalog="catalog" :workcell="cell" :devices="devices" :locations="locations"
+                        :disabled="savingAction" creating @change="updateManualAction" @bind="bindManualAction" />
+                    <p v-if="manualActionError" class="notice error" role="alert">{{ manualActionError }}</p>
+                    <div class="dialog-actions">
+                        <button type="button" :disabled="savingAction" @click="closeManualAction">取消</button>
+                        <button type="submit" class="primary" :disabled="savingAction || !manualAction.name.trim()">{{ savingAction ? '正在校验…' : '保存动作' }}</button>
+                    </div>
+                </form>
+            </dialog>
             <dialog id="flow-preview-dialog" ref="previewDialog" class="flow-preview-dialog">
                 <div class="flow-dialog-title"><h2>仿真预览</h2><button id="close-flow-preview" type="button" @click="previewDialog.close()">关闭</button></div>
-                <p class="muted">{{ previewStatus.text }}</p>
+                <p class="muted">{{ previewSummary }}</p>
                 <div id="recipe-preview"><PreviewTimeline v-if="preview" :report="preview" :devices="cell.devices" :operation-label="label" /></div>
             </dialog>
             <dialog ref="clearDialog" aria-labelledby="flow-clear-title">

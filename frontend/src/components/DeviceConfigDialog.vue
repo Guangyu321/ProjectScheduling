@@ -12,11 +12,17 @@ const form = ref({});
 const modes = { create: '添加设备', view: '设备详情', edit: '修改设备', delete: '删除设备' };
 const writable = computed(() => ['create', 'edit'].includes(mode.value));
 const fixed = computed(() => Boolean(detail.value?.fixed));
+const customModel = computed(() => form.value.kind === 'custom');
+const profile = computed(() => props.profiles.find(item => item.kind === form.value.kind));
+const builtInCapabilities = computed(() => mode.value === 'create' ? profile.value?.capabilities ?? [] :
+    detail.value?.device?.capabilities.filter(capability => !capability.startsWith('custom.')) ?? []);
 const blankSlot = () => ({ point: '', reachable: true });
+const blankAction = () => ({ name: '', id: '' });
 
 function selectKind() {
-    const profile = props.profiles.find(item => item.kind === form.value.kind);
-    form.value.slots = Array.from({ length: profile?.slot_count ?? 1 }, blankSlot);
+    form.value.slots = Array.from({ length: profile.value?.slot_count ?? 1 }, blankSlot);
+    if (customModel.value && !form.value.custom_actions.length) form.value.custom_actions.push(blankAction());
+    if (!customModel.value) form.value.custom_actions = form.value.custom_actions.filter(action => action.name || action.id);
 }
 
 async function open(action, data) {
@@ -26,6 +32,7 @@ async function open(action, data) {
     const device = data.device;
     form.value = {
         kind: device?.kind ?? props.profiles[0]?.kind ?? '', number: device?.number ?? '',
+        model_name: device?.model_name ?? '', custom_actions: device?.custom_actions?.map(action => ({ ...action })) ?? [],
         physical_location: device?.physical_location ?? '', protocol: device?.protocol ?? '', state: device?.state ?? 'idle',
         slots: data.slots?.map(({ id, point, reachable }) => ({ id, point, reachable })) ?? [],
     };
@@ -44,11 +51,12 @@ function submit() {
             path += `/${encodeURIComponent(detail.value.device.id)}/${action}`;
         }
         if (writable.value) {
-            const { kind, number, physical_location, protocol, state, slots } = form.value;
+            const { kind, number, model_name, custom_actions, physical_location, protocol, state, slots } = form.value;
             fields.device = { physical_location, protocol, state };
             if (number !== '') fields.device.number = number;
             if (mode.value === 'create') fields.device.kind = kind;
-            if (!fixed.value) fields.device.slots = slots;
+            if (customModel.value) fields.device.model_name = model_name;
+            if (!fixed.value) Object.assign(fields.device, { slots, custom_actions });
         }
         error.value = '';
         props.act(path, fields, {
@@ -71,6 +79,8 @@ defineExpose({ open });
                     <label v-if="mode === 'create'">设备型号<select v-model="form.kind" @change="selectKind" required>
                         <option v-for="profile in profiles" :key="profile.kind" :value="profile.kind">{{ profile.name }}</option>
                     </select></label>
+                    <label v-if="customModel">自定义型号名称<input v-model.trim="form.model_name" maxlength="100" required
+                        placeholder="例如 光学工作站"></label>
                     <label>设备编号<input v-model.number="form.number" type="number" min="1" max="9999" step="1"
                         :required="mode === 'edit'" :placeholder="mode === 'create' ? '留空自动编号' : undefined"></label>
                     <label>物理位置<input v-model="form.physical_location" maxlength="100" placeholder="例如 A区-02"></label>
@@ -79,6 +89,17 @@ defineExpose({ open });
                         <option value="idle">正常</option><option value="offline">离线</option><option value="fault">故障</option>
                     </select></label>
                 </div>
+                <fieldset v-if="!fixed" class="device-slots">
+                    <legend>设备能力（动作类型）</legend>
+                    <p v-if="builtInCapabilities.length" class="muted">内置能力 {{ builtInCapabilities.join('、') }}</p>
+                    <div v-for="(action, index) in form.custom_actions" :key="index" class="config-slot config-capability">
+                        <label>动作名称<input v-model.trim="action.name" maxlength="100" required placeholder="例如 光学检查"></label>
+                        <label>能力标识<input v-model.trim="action.id" maxlength="47" required placeholder="例如 optical_check"></label>
+                        <button type="button" :aria-label="'移除能力 ' + (index + 1)" :disabled="customModel && form.custom_actions.length === 1"
+                            @click="form.custom_actions.splice(index, 1)">移除</button>
+                    </div>
+                    <button type="button" @click="form.custom_actions.push(blankAction())">＋ 添加能力</button>
+                </fieldset>
                 <fieldset v-if="!fixed" class="device-slots">
                     <legend>板位与转运点位</legend>
                     <div v-for="(slot, index) in form.slots" :key="slot.id || index" class="config-slot">
@@ -98,6 +119,9 @@ defineExpose({ open });
                     <dt>协议 / 驱动</dt><dd>{{ detail.device.protocol || '本地模拟' }} / {{ detail.device.driver }}</dd>
                     <dt>物理位置</dt><dd>{{ detail.device.physical_location || '—' }}</dd>
                     <dt>设备能力</dt><dd>{{ detail.device.capabilities.join('、') }}</dd>
+                    <template v-if="detail.device.custom_actions?.length">
+                        <dt>自定义动作</dt><dd>{{ detail.device.custom_actions.map(action => `${action.name}（${action.id}）`).join('、') }}</dd>
+                    </template>
                     <dt>调度资源</dt><dd>{{ detail.resources.map(resource => resource.id).join('、') || '—' }}</dd>
                 </dl>
                 <div class="table-scroll"><table>
@@ -127,6 +151,7 @@ dialog { width: min(680px, calc(100vw - 28px)); }
 .config-slot label { display: grid; gap: 3px; font-size: 12px; }
 .config-slot code, .slot-access { align-self: center; overflow-wrap: anywhere; }
 .config-slot button { padding: 8px; }
+.config-capability { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
 .device-detail { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; }
 .device-detail dt { color: var(--muted); }
 .device-detail dd { margin: 0; overflow-wrap: anywhere; }

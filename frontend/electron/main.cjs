@@ -6,10 +6,10 @@ const origin = 'labflow://app';
 const assets = path.join(__dirname, '..', 'dist');
 const assetTypes = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
 const apiPaths = {
-    GET: [/^\/api\/v1\/(?:bootstrap|state|history|recipes|drivers)$/, /^\/api\/v1\/devices\/[^/]+$/],
+    GET: [/^\/api\/v1\/(?:bootstrap|state|history|alarms\/history|recipes|drivers)$/, /^\/api\/v1\/devices\/[^/]+(?:\/debug)?$/],
     POST: [
-        /^\/api\/v1\/(?:recipes(?:\/(?:preview|rename|delete))?|runs(?:\/[a-z0-9-]+\/(?:pause|resume|cancel|recover))?|alarms\/[a-z0-9-]+\/acknowledge|recoveries\/[a-z0-9-]+\/resolve)$/i,
-        /^\/api\/v1\/devices(?:\/[^/]+\/(?:availability|configuration|delete))?$/
+        /^\/api\/v1\/(?:recipes(?:\/(?:preview|validate-action|rename|delete))?|runs(?:\/[a-z0-9-]+\/(?:pause|resume|cancel|recover))?|alarms\/[a-z0-9-]+\/acknowledge|recoveries\/[a-z0-9-]+\/resolve)$/i,
+        /^\/api\/v1\/devices(?:\/[^/]+\/(?:availability|configuration|delete|debug))?$/
     ]
 };
 const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "

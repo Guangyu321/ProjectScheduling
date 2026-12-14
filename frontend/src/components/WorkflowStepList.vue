@@ -1,12 +1,12 @@
 <script setup>
 import { computed, nextTick, ref } from 'vue';
 import {
-    appearance, branchControls, closingControls, controlLabel, endId,
+    appearance, branchControls, closingControls, endId,
     openingControls, paletteDragType, rowDragType, startId
 } from '../flow-steps.js';
 
 const props = defineProps({
-    operations: Array, selected: String, working: Boolean, operationLabel: Function, deviceLabel: Function
+    operations: Array, selected: String, working: Boolean, stepLabel: Function, deviceLabel: Function
 });
 const emit = defineEmits(['select', 'add', 'reorder', 'action']);
 const list = ref(null);
@@ -19,7 +19,7 @@ const rows = computed(() => {
         if (closingControls.has(item.control) || branchControls.has(item.control)) depth = Math.max(0, depth - 1);
         const result = {
             ...item, depth: Math.min(depth, 8),
-            title: item.control ? controlLabel(item.control) : props.operationLabel(item.capability),
+            title: props.stepLabel(item),
             icon: item.control ? ['⋮', 'control'] : appearance(item.capability)
         };
         if (openingControls.has(item.control) || branchControls.has(item.control)) depth++;
@@ -100,7 +100,7 @@ defineExpose({ reveal, clearDrop });
                 <span class="flow-row-device">批次启动</span><span class="flow-row-state">固定</span>
             </button>
             <div v-if="!rows.length" class="flow-list-empty"
-                @dragover.stop="allowDrop($event, 0)" @drop.stop="drop($event, 0)">从左侧拖入节点，或点击节点添加</div>
+                @dragover.stop="allowDrop($event, 0)" @drop.stop="drop($event, 0)">双击左侧节点添加，或将节点拖到这里</div>
             <button v-for="(item, index) in rows" :key="item.id" type="button"
                 class="flow-step-row operation-card" draggable="true"
                 :class="{ 'row-selected': selected === item.id, 'row-disabled': item.enabled === false, 'row-drop': dropIndex === index }"
@@ -111,7 +111,9 @@ defineExpose({ reveal, clearDrop });
                 <span class="flow-row-item" :style="{ '--flow-indent': item.depth }"><span class="flow-row-grip" aria-hidden="true">⠿</span>
                     <span class="flow-icon" :class="'flow-icon-' + item.icon[1]" aria-hidden="true">{{ item.icon[0] }}</span>
                     <strong class="flow-node-title">{{ item.title }}</strong></span>
-                <span class="flow-row-device">{{ item.control ? '流程控制' : item.device_id ? deviceLabel(item.device_id) : '设备自动匹配' }}</span>
+                <span v-if="item.control" class="flow-row-device">流程控制</span>
+                <span v-else-if="item.device_id" class="flow-row-device">{{ deviceLabel(item.device_id) }}</span>
+                <span v-else class="flow-row-device">{{ item.capability ? '设备自动匹配' : '待绑定设备能力' }}</span>
                 <span class="flow-row-state">{{ item.enabled === false ? '已禁用' : '启用' }}</span>
             </button>
             <button type="button" class="flow-step-row flow-endpoint" :class="{ 'row-selected': selected === endId, 'row-drop': dropIndex === operations.length }"

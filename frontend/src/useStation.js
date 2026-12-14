@@ -19,9 +19,12 @@ export function useStation() {
     }
 
     function apply(data) {
+        const serviceErrorChanged = data.service_error !== state.value?.service_error || connection.value === '连接中断';
         state.value = data;
         connection.value = data.service_error ? '执行器已停留' : '已连接';
-        if (data.service_error) notify('后台执行已暂停推进：' + data.service_error, true);
+        if (data.service_error && serviceErrorChanged) {
+            notify('后台执行已暂停推进：' + data.service_error, true);
+        }
     }
 
     async function refresh() {

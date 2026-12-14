@@ -1,8 +1,10 @@
 <script setup>
-import { computed, nextTick, ref } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import RunViews from './components/RunViews.vue';
 import DeviceManagement from './components/DeviceManagement.vue';
+import DeviceDebug from './components/DeviceDebug.vue';
 import WorkflowComposer from './components/WorkflowComposer.vue';
+import FlowNoticePanel from './components/FlowNoticePanel.vue';
 import RecoveryView from './components/RecoveryView.vue';
 import RunDialogs from './components/RunDialogs.vue';
 import { downloadJson, stateLabel } from './labels.js';
@@ -10,9 +12,9 @@ import { useStation } from './useStation.js';
 
 const navigation = [
     ['overview', '运行总览'], ['composer', '流程编排'], ['flow-settings', '流程设置'],
-    ['devices', '设备与板位'], ['recovery', '报警与恢复'], ['events', '执行日志'], ['history', '批次历史']
+    ['devices', '设备模块'], ['recovery', '报警中心'], ['logs', '运行日志']
 ];
-const pageHeadings = { composer: '流程设计', 'flow-settings': '流程设置', devices: '设备管理' };
+const pageHeadings = { composer: '流程设计', 'flow-settings': '流程设置', devices: '设备模块', 'device-debug': '单设备调试' };
 const hints = {
     empty: '选择流程模板，或先到流程编排组合实验步骤。',
     running: '依赖满足且资源可用时，自动派发下一步。',
@@ -24,6 +26,8 @@ const hints = {
     succeeded: '全部步骤已完成，样品板已到达流程配置的最终位置。'
 };
 const view = ref('overview');
+const debugId = ref(null);
+let debugTrigger;
 const pageHeading = computed(() => pageHeadings[view.value]);
 const pageName = ref(null);
 const inComposer = computed(() => view.value === 'composer' || view.value === 'flow-settings');
@@ -32,6 +36,9 @@ const dialogs = ref(null);
 const composer = ref(null);
 const composerReady = ref(false);
 const { bootstrap, state, history, notice, connection, busy, ended, canCreate, notify, act, loadHistory, refreshDevices } = useStation();
+const debugDevice = computed(() => state.value?.devices.find(device => device.id === debugId.value));
+const notices = ref([]);
+let nextNoticeId = 0;
 const runState = computed(() => state.value?.state ?? 'empty');
 const completed = computed(() => state.value?.steps.filter(step => step.state === 'succeeded').length ?? 0);
 const stepCount = computed(() => state.value?.steps.length ?? 0);
@@ -39,21 +46,37 @@ const alarmCount = computed(() => state.value?.alarms.filter(alarm => alarm.stat
 const locks = computed(() => state.value?.locks.length ?? 0);
 const canControl = computed(() => state.value && !busy.value && connection.value !== '连接中断' && !ended.value);
 
+function addNotice(text, error = false) {
+    notices.value.unshift({ id: ++nextNoticeId, text, error });
+}
+
+watch(notice, message => {
+    if (message) addNotice(message.text, message.error);
+}, { flush: 'sync' });
+
 function actor() {
     const value = operator.value.trim();
     if (!value) throw new Error('请填写操作人');
     return value;
 }
 
-function go(target) {
-    view.value = target;
-    if (target === 'history') loadHistory();
-}
-
 async function openEditorPage(target) {
-    go(target);
+    view.value = target;
     await nextTick();
     pageName.value?.focus();
+}
+
+async function openDeviceDebug(id, trigger) {
+    debugId.value = id;
+    debugTrigger = trigger;
+    await openEditorPage('device-debug');
+}
+
+async function closeDeviceDebug() {
+    view.value = 'devices';
+    await nextTick();
+    if (debugTrigger?.isConnected) debugTrigger.focus();
+    else pageName.value?.focus();
 }
 
 function openRun(preferred) {
@@ -85,27 +108,31 @@ function setDeviceAvailability(id, enabled) {
         <p class="nav-label">工作站</p>
         <nav aria-label="主导航">
             <button v-for="[id, label] in navigation" :key="id" :data-view="id"
-                class="nav" :class="{ active: view === id }"
-                :aria-current="view === id ? 'page' : undefined"
-                @click="go(id)">{{ label }}<span v-if="id === 'recovery'" id="nav-alarm">{{ alarmCount }}</span></button>
+                class="nav" :class="{ active: view === id || (id === 'devices' && view === 'device-debug') }"
+                :aria-current="view === id || (id === 'devices' && view === 'device-debug') ? 'page' : undefined"
+                @click="view = id">{{ label }}<span v-if="id === 'recovery'" id="nav-alarm">{{ alarmCount }}</span></button>
         </nav>
-        <div class="sidebar-foot"><span class="dot"></span> 本地模拟工作站</div>
+        <div class="sidebar-foot sidebar-operator">
+            <label for="actor">操作人</label><input id="actor" v-model="operator" maxlength="100" required>
+        </div>
     </aside>
     <main>
         <header :class="{ 'flow-page-header': pageHeading }">
             <h1 v-if="pageHeading" id="page-name" ref="pageName" tabindex="-1">{{ pageHeading }}</h1>
             <div v-else class="breadcrumb">工作站 / <span id="page-name">{{ navigation.find(([id]) => id === view)[1] }}</span></div>
-            <div class="operator">
-                <label for="actor">操作人</label><input id="actor" v-model="operator" maxlength="100" required>
+            <div class="operator station-status">
+                <span><span class="dot" aria-hidden="true"></span>本地模拟工作站</span>
                 <span id="connection" class="connection">{{ connection }}</span>
             </div>
         </header>
-        <div v-show="!pageHeading" class="page-title">
+        <FlowNoticePanel :messages="notices"
+            @remove="id => notices = notices.filter(message => message.id !== id)"
+            @clear="notices = []" />
+        <div v-show="view === 'overview'" class="page-title">
             <h1>工作站排程与执行</h1>
             <button id="new-run" class="primary" :disabled="!canCreate || !composerReady" @click="openRun()">＋ 新建模拟批次</button>
         </div>
-        <p v-if="notice" id="notice" role="status" class="notice" :class="{ error: notice.error }">{{ notice.text }}</p>
-        <section v-show="!pageHeading" class="stats">
+        <section v-show="view === 'overview'" class="stats">
             <article><span>批次状态</span><strong id="stat-state">{{ stateLabel(runState) }}</strong>
                 <small id="stat-run">{{ state?.run_id ? (state.workflow.name || state.workflow.definition_id) + ' · ' + state.run_id.slice(0, 8) : '等待创建批次' }}</small>
             </article>
@@ -123,7 +150,7 @@ function setDeviceAvailability(id, enabled) {
                 <DeviceManagement :state="state" :busy="busy" :connected="connection === '已连接'"
                     :profiles="bootstrap?.device_profiles || []" :actor="actor" :act="act" :notify="notify"
                     :fixed-device="bootstrap?.workcell.transport.robot_id"
-                    @refresh="refreshDevices" @set-availability="setDeviceAvailability" />
+                    @refresh="refreshDevices" @set-availability="setDeviceAvailability" @open-debug="openDeviceDebug" />
             </template>
             <template #controls>
                 <div class="card run-card">
@@ -139,12 +166,25 @@ function setDeviceAvailability(id, enabled) {
                 </div>
             </template>
         </RunViews>
+        <DeviceDebug v-if="view === 'device-debug'" :key="debugId" :device="debugDevice"
+            :connected="connection !== '连接中断'" @back="closeDeviceDebug" />
         <WorkflowComposer ref="composer" v-show="inComposer" :show-settings="view === 'flow-settings'"
-            :bootstrap="bootstrap" :devices="state?.devices" :actor="actor" :notify="notify"
+            :bootstrap="bootstrap" :devices="state?.devices" :actor="actor" :notify="addNotice"
             @ready="composerReady = $event" @open-run="openRun" @navigate="openEditorPage" />
-        <RecoveryView v-show="view === 'recovery'" :state="state" :notice="notice" :actor="actor" :act="act" :notify="notify" :busy="busy" />
+        <RecoveryView v-show="view === 'recovery'" :active="view === 'recovery'"
+            :state="state" :notice="notice" :actor="actor" :act="act" :notify="notify" :busy="busy" />
         <footer v-show="!inComposer">SIMULATION MODE <span>本地单操作台 · 尚未连接真实设备</span></footer>
     </main>
     <RunDialogs ref="dialogs" :actor="actor" :act="act" :notify="notify" :notice="notice" :busy="busy" />
 </template>
+
+<style>
+main > :is(#view-devices, #view-logs, #view-recovery) { margin-block-start: 20px; }
+.sidebar .sidebar-operator { display: grid; gap: 5px; }
+.sidebar-operator input { width: 100%; min-width: 0; padding: 5px 8px; }
+.station-status { flex-wrap: wrap; justify-content: flex-end; gap: 4px 10px; }
+@media (max-width: 760px) {
+    .sidebar .sidebar-operator { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; margin-top: 12px; }
+}
+</style>
 

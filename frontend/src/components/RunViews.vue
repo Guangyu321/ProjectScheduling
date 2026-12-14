@@ -1,21 +1,26 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { deviceLabels, scenarios, stateLabel } from '../labels.js';
 import ExecutionTimeline from './ExecutionTimeline.vue';
 
 const props = defineProps({ view: String, state: Object, history: Array });
 const deviceLabel = computed(() => deviceLabels(props.state?.devices));
-defineEmits(['refresh-history']);
+const emit = defineEmits(['refresh-history']);
 const filter = ref('');
 const overviewTabs = [['gantt', '执行甘特图'], ['schedule', '调度状态']];
 const overviewTab = ref('gantt');
-const overviewTabList = ref(null);
+const logTabs = [['history', '批次历史'], ['events', '执行日志']];
+const logTab = ref('history');
 
-function focusOverviewTab(index) {
-    const count = overviewTabs.length;
+watch(() => props.view === 'logs' && logTab.value === 'history', visible => {
+    if (visible) emit('refresh-history');
+});
+
+function focusTab(event, tabs, index) {
+    const count = tabs.length;
     const next = (index + count) % count;
-    overviewTab.value = overviewTabs[next][0];
-    overviewTabList.value.children[next].focus();
+    event.currentTarget.parentElement.children[next].focus();
+    return tabs[next][0];
 }
 
 const eventNames = {
@@ -72,12 +77,13 @@ function waitingFor(entry) {
     <section v-show="view === 'overview'" class="view" id="view-overview">
         <slot name="controls" />
         <div class="card">
-            <div ref="overviewTabList" class="overview-tabs" role="tablist" aria-label="执行视图">
+            <div class="view-tabs" role="tablist" aria-label="执行视图">
                 <button v-for="([id, label], index) in overviewTabs" :id="'overview-tab-' + id" :key="id" type="button" role="tab"
                     :aria-controls="'view-' + id" :aria-selected="overviewTab === id" :tabindex="overviewTab === id ? 0 : -1"
-                    @click="overviewTab = id" @keydown.left.prevent="focusOverviewTab(index - 1)"
-                    @keydown.right.prevent="focusOverviewTab(index + 1)" @keydown.home.prevent="focusOverviewTab(0)"
-                    @keydown.end.prevent="focusOverviewTab(overviewTabs.length - 1)">{{ label }}</button>
+                    @click="overviewTab = id" @keydown.left.prevent="overviewTab = focusTab($event, overviewTabs, index - 1)"
+                    @keydown.right.prevent="overviewTab = focusTab($event, overviewTabs, index + 1)"
+                    @keydown.home.prevent="overviewTab = focusTab($event, overviewTabs, 0)"
+                    @keydown.end.prevent="overviewTab = focusTab($event, overviewTabs, overviewTabs.length - 1)">{{ label }}</button>
             </div>
             <section v-show="overviewTab === 'gantt'" id="view-gantt" role="tabpanel" aria-labelledby="overview-tab-gantt">
                 <ExecutionTimeline :state="state" />
@@ -141,22 +147,18 @@ function waitingFor(entry) {
         </div>
     </section>
 
-    <section v-show="view === 'events'" class="view" id="view-events">
-        <div class="card"><div class="card-title"><h2>执行审计日志</h2>
-            <label>筛选 <input id="event-filter" v-model="filter" placeholder="事件、步骤或操作人"></label></div>
-            <div class="table-scroll"><table>
-                <thead><tr><th>序号</th><th>虚拟时间</th><th>事件</th><th>对象</th><th>详情</th></tr></thead>
-                <tbody id="event-rows">
-                    <tr v-for="event in filteredEvents" :key="event.seq"><td>{{ event.seq }}</td><td>{{ event.sim_time }}s</td>
-                        <td>{{ eventNames[event.kind] || event.kind }}</td><td>{{ event.subject }}</td><td class="details">{{ JSON.stringify(event.body) }}</td></tr>
-                    <tr v-if="!filteredEvents.length"><td colspan="5" class="empty">没有匹配的记录</td></tr>
-                </tbody>
-            </table></div>
+    <section v-show="view === 'logs'" class="view" id="view-logs">
+        <div class="view-tabs" role="tablist" aria-label="日志视图">
+            <button v-for="([id, label], index) in logTabs" :id="'log-tab-' + id" :key="id" type="button" role="tab"
+                :aria-controls="'view-' + id" :aria-selected="logTab === id" :tabindex="logTab === id ? 0 : -1"
+                @click="logTab = id" @keydown.left.prevent="logTab = focusTab($event, logTabs, index - 1)"
+                @keydown.right.prevent="logTab = focusTab($event, logTabs, index + 1)"
+                @keydown.home.prevent="logTab = focusTab($event, logTabs, 0)"
+                @keydown.end.prevent="logTab = focusTab($event, logTabs, logTabs.length - 1)">{{ label }}</button>
         </div>
-    </section>
 
-    <section v-show="view === 'history'" class="view" id="view-history">
-        <div class="card"><div class="card-title"><h2>批次历史</h2><button id="refresh-history" @click="$emit('refresh-history')">刷新</button></div>
+        <section v-show="logTab === 'history'" id="view-history" class="card" role="tabpanel" aria-labelledby="log-tab-history">
+            <div class="card-title"><h2>批次历史</h2><button id="refresh-history" type="button" @click="emit('refresh-history')">刷新</button></div>
             <p class="muted">每个批次独立保存。批次结束并完成资源核实后，可以开始下一批。</p>
             <div class="table-scroll"><table>
                 <thead><tr><th>批次</th><th>创建时间</th><th>流程 / 场景</th><th>状态</th><th>完成步骤</th><th>虚拟时间</th></tr></thead>
@@ -169,14 +171,28 @@ function waitingFor(entry) {
                     <tr v-if="!history.length"><td colspan="6" class="empty">还没有运行历史</td></tr>
                 </tbody>
             </table></div>
-        </div>
+        </section>
+
+        <section v-show="logTab === 'events'" id="view-events" class="card" role="tabpanel" aria-labelledby="log-tab-events">
+            <div class="card-title"><h2>执行审计日志</h2>
+                <label>筛选 <input id="event-filter" v-model="filter" placeholder="事件、步骤或操作人"></label></div>
+            <div class="table-scroll"><table>
+                <thead><tr><th>序号</th><th>虚拟时间</th><th>事件</th><th>对象</th><th>详情</th></tr></thead>
+                <tbody id="event-rows">
+                    <tr v-for="event in filteredEvents" :key="event.seq"><td>{{ event.seq }}</td><td>{{ event.sim_time }}s</td>
+                        <td>{{ eventNames[event.kind] || event.kind }}</td><td>{{ event.subject }}</td><td class="details">{{ JSON.stringify(event.body) }}</td></tr>
+                    <tr v-if="!filteredEvents.length"><td colspan="5" class="empty">没有匹配的记录</td></tr>
+                </tbody>
+            </table></div>
+        </section>
     </section>
 </template>
 
 <style scoped>
-.overview-tabs { display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 9px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
-.overview-tabs button { padding: 5px 10px; border-color: transparent; background: transparent; color: var(--muted); font-size: 13px; }
-.overview-tabs button[aria-selected='true'] { background: #e6f2f4; color: #096c76; font-weight: 650; }
+#view-events .card-title { flex-wrap: wrap; }
+.view-tabs { display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 9px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
+.view-tabs button { padding: 5px 10px; border-color: transparent; background: transparent; color: var(--muted); font-size: 13px; }
+.view-tabs button[aria-selected='true'] { background: #e6f2f4; color: #096c76; font-weight: 650; }
 .overview-schedule-scroll { max-height: min(62dvh, 560px); }
 .overview-schedule-scroll thead th { position: sticky; top: 0; z-index: 1; }
 .schedule-timestamp { font-variant-numeric: tabular-nums; }

@@ -6,7 +6,7 @@ import DeviceConfigDialog from './DeviceConfigDialog.vue';
 
 const props = defineProps({ state: Object, busy: Boolean, connected: Boolean, profiles: Array, fixedDevice: String,
     actor: Function, act: Function, notify: Function });
-defineEmits(['refresh', 'set-availability']);
+defineEmits(['refresh', 'set-availability', 'open-debug']);
 
 const query = ref('');
 const filter = ref('all');
@@ -17,7 +17,7 @@ const canConfigure = computed(() => props.connected && !props.busy && !reading.v
 const statusLabels = { idle: '在线', busy: '运行中', disabled: '已下线' };
 const kinds = {
     robot: '转运', liquid_handler: '液体处理', sealer: '封膜', peeler: '撕膜', shaker: '振荡',
-    fridge: '存储', stack: '耗材供给', fluorometer: '检测', centrifuge: '离心', scanner: '身份识别',
+    fridge: '存储', stack: '耗材供给', fluorometer: '检测', centrifuge: '离心', scanner: '身份识别', custom: '自定义',
 };
 const statusName = status => statusLabels[status] ?? stateLabel(status);
 const slots = computed(() => {
@@ -46,6 +46,7 @@ const visible = computed(() => {
     const term = query.value.trim().toLowerCase();
     return devices.value.filter(device => (filter.value === 'all' || device.status === filter.value) &&
         [device.display_name, device.id, kinds[device.kind], device.physical_location, ...device.capabilities,
+            ...(device.custom_actions ?? []).map(action => action.name),
             ...(slots.value.get(device.id) ?? [])].some(value => value?.toLowerCase().includes(term)));
 });
 
@@ -95,7 +96,12 @@ function utilization(device) {
                 </tr></thead>
                 <tbody>
                     <tr v-for="device in visible" :key="device.id" :data-device-id="device.id">
-                        <th scope="row"><strong>{{ device.display_name ?? device.id }}</strong><code>{{ device.id }}</code></th>
+                        <th scope="row">
+                            <button class="device-debug-link" type="button"
+                                @click="$emit('open-debug', device.id, $event.currentTarget)">
+                                <strong>{{ device.display_name ?? device.id }}</strong><code>{{ device.id }}</code>
+                            </button>
+                        </th>
                         <td>{{ kinds[device.kind] ?? device.kind }}<small>{{ device.capabilities.join(' · ') }}</small></td>
                         <td><span class="device-status" :data-status="device.status">{{ statusName(device.status) }}</span></td>
                         <td>{{ device.protocol || '本地模拟' }}<small>{{ device.driver }}</small></td>
@@ -142,6 +148,8 @@ function utilization(device) {
 .device-management tbody tr:hover { background: var(--paper); }
 .device-management :is(code, small) { display: block; color: var(--muted); font-size: 11px; }
 .device-management button { padding: 4px 11px; }
+.device-management .device-debug-link { padding: 0; border: 0; background: transparent; text-align: left; color: var(--accent); }
+.device-debug-link strong { text-decoration: underline; text-underline-offset: 3px; }
 .device-actions { display: flex; flex-wrap: wrap; gap: 5px; min-width: 108px; }
 .device-actions button { padding: 3px 8px; }
 .device-break { white-space: normal; overflow-wrap: anywhere; max-width: 190px; }
