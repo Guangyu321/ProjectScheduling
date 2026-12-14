@@ -12,7 +12,7 @@ from uuid import uuid4
 from ..execution.controls import ConflictError
 from ..devices.drivers import DeviceRouter, default_registry
 from ..execution.engine import Engine
-from ..persistence.storage import Store, digest
+from ..persistence.storage import Store, digest, read_alarm_records
 from ..workflows.validation import (
     plate_capacity,
     require_available_route,
@@ -24,9 +24,11 @@ from ..workflows.recipes import (
     default_recipe,
     operation_catalog,
     preview_recipe,
+    validate_custom_action,
 )
 from ..paths import EXAMPLES_DIR
 from .station import numbered_devices, station_state
+from .device_debug import debug_options, run_device_demo
 from .device_configuration import (
     DeviceNotFoundError,
     change_device,
@@ -295,6 +297,23 @@ class PanelService:
             "fixed": fixed,
             "workcell_revision": self.workcell_revision,
         }
+
+    def _debug_device(self, device_id, submission=None):
+        device = next((row for row in self.cell["devices"] if row["id"] == device_id), None)
+        if device is None:
+            raise DeviceNotFoundError("未找到设备")
+        transport = self.cell["transport"]
+        if submission is None:
+            return {
+                "workcell_revision": self.workcell_revision,
+                "demos": debug_options(device, transport),
+            }
+        if submission["expected_revision"] != self.workcell_revision:
+            raise ConflictError("设备配置已更新，请重新加载调试动作。")
+        return run_device_demo(
+            device, transport, submission["capability"], submission["parameter_value"],
+            submission["input_data"],
+        )
 
     def _change_device(
         self, action, actor, expected_revision, device_id=None, device=None
@@ -663,6 +682,18 @@ class PanelService:
         self._save_summary()
         return self._state()
 
+    def _alarm_history(self):
+        current_session = self.current["session_id"] if self.current else None
+        alarms = []
+        for record in self.panel.meta("catalog", []):
+            session_id = record["session_id"]
+            if session_id == current_session:
+                continue
+            path = self.directory / "batches" / session_id / "runtime.sqlite"
+            if path.is_file():
+                alarms.extend(read_alarm_records(path))
+        return sorted(alarms, key=lambda alarm: alarm["occurred_at"] or "", reverse=True)
+
     def _dispatch(self, action, payload):
         if action == "register_listener":
             with self.panel.transaction():
@@ -689,14 +720,22 @@ class PanelService:
             return self._delete_recipe(payload)
         if action == "preview_recipe":
             return preview_recipe(self._available_cell(), payload.get("recipe"))
+        if action == "validate_custom_action":
+            custom_action = payload.get("step")
+            validate_custom_action(self.cell, custom_action)
+            return {"step": custom_action}
         if action == "set_device_enabled":
             return self._set_device_enabled(**payload)
         if action == "device":
             return self._device(**payload)
+        if action == "debug_device":
+            return self._debug_device(**payload)
         if action in ("create_device", "update_device", "delete_device"):
             return self._change_device(action.removesuffix("_device"), **payload)
         if action == "state":
             return self._state()
+        if action == "alarm_history":
+            return self._alarm_history()
         if action == "history":
             self._save_summary()
             return [

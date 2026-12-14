@@ -56,7 +56,7 @@ def numbered_devices(devices):
         {
             **device,
             "number": assigned[device["id"]],
-            "display_name": f"{DEVICE_NAMES.get(device['kind'], device['kind'])}-{assigned[device['id']]}",
+            "display_name": f"{device.get('model_name') or DEVICE_NAMES.get(device['kind'], device['kind'])}-{assigned[device['id']]}",
         }
         for device in devices
     ]

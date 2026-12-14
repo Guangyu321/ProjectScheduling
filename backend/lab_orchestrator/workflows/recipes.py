@@ -31,9 +31,11 @@ LABELS = {
 def operation_catalog(cell):
     robot_id = cell["transport"]["robot_id"]
     capabilities = {cap for d in cell["devices"] for cap in d["capabilities"]}
+    custom_names = {action["id"]: action["name"]
+                    for device in cell["devices"] for action in device.get("custom_actions", [])}
     result = []
-    for cap in sorted(capabilities, key=lambda cap: (cap != TRANSPORT_CAPABILITY, cap)):
-        label, method, duration = LABELS.get(cap, (cap, "SIM_METHOD_V1", 1))
+    for cap in sorted(capabilities, key=lambda cap: (cap != TRANSPORT_CAPABILITY, cap in custom_names, cap)):
+        label, method, duration = LABELS.get(cap, (custom_names.get(cap, cap), "SIM_METHOD_V1", 1))
         devices = [
             d["id"]
             for d in cell["devices"]
@@ -114,6 +116,66 @@ def compile_recipe(cell, recipe):
         raise ValueError(f"流程配置格式错误：{exc}") from exc
 
 
+def _validate_action_fields(op, robot_id, reachable):
+    is_transport = op.get("capability") == TRANSPORT_CAPABILITY
+    action_fields = {"source", "target"} if is_transport else {"location", "method_id"}
+    base_fields = {
+        "id", "name", "custom", "enabled", "capability", "device_id",
+        "estimated_duration_s", "timeout_s",
+    }
+    require(set(op) <= base_fields | action_fields, "实验步骤包含不支持的字段")
+    action_name = op.get("name", "")
+    require(isinstance(action_name, str) and len(action_name) <= 100, "动作名称必须是最多 100 字的文本")
+    custom = op.get("custom", False)
+    require(type(custom) is bool, "自定义动作标记必须为布尔值")
+    if custom:
+        require(action_name.strip(), "请填写自定义动作名称")
+    require(isinstance(op.get("capability"), str), "请选择实验能力")
+    if not op.get("enabled", True):
+        return
+    if custom:
+        require(op["capability"].strip(), f"动作「{action_name}」尚未绑定设备能力")
+    fields = ("device_id", "source", "target") if is_transport else ("device_id", "location")
+    for field in fields:
+        require(isinstance(op.get(field, ""), str), f"{field} 必须是字符串")
+    for field in ("estimated_duration_s", "timeout_s"):
+        number = op.get(field)
+        require(
+            type(number) in (int, float) and 0 < number <= 86400 and math.isfinite(number),
+            "时长必须大于 0 且不超过 86400 秒",
+        )
+    require(op["timeout_s"] >= op["estimated_duration_s"], "超时时间不能小于预计时长")
+    if is_transport:
+        name = f"机械臂步骤 {op['id']}"
+        require(op.get("device_id", "") in ("", robot_id), f"{name}：请选择工作站机械臂")
+        require(op.get("target") in reachable | {NEXT_DEVICE, FINAL_LOCATION}, f"{name}：请选择可达的目标板位")
+        require(not op.get("source") or op["source"] in reachable, f"{name}：源板位不可达")
+    elif op["capability"] != "identity.scan":
+        require(
+            isinstance(op.get("method_id"), str) and 0 < len(op["method_id"].strip()) <= 200,
+            "请填写方法标识（最多 200 字）",
+        )
+
+
+def validate_custom_action(cell, action):
+    """Validate library properties independently of a recipe's plate route."""
+    require(isinstance(action, dict) and action.get("custom") is True, "请提供自定义动作")
+    _identifier(action.get("id"), "动作标识")
+    require(action.get("enabled", True) is True, "节点库动作必须启用")
+    travel = cell["transport"]
+    _validate_action_fields(action, travel["robot_id"], set(travel["reachable_locations"]))
+    capability = action["capability"]
+    entry = next((item for item in operation_catalog(cell) if item["capability"] == capability), None)
+    require(entry is not None, "工作站不支持所选执行能力")
+    device = action.get("device_id")
+    require(not device or device in entry["devices"], "所选设备不支持此执行能力")
+    if capability != TRANSPORT_CAPABILITY:
+        location = action.get("location")
+        devices = {device} if device else set(entry["devices"])
+        require(any(slot["device_id"] in devices and (not location or location == slot["id"])
+                    for slot in cell["locations"]), "操作板位与所选设备或执行能力不匹配")
+
+
 def _compile(cell, recipe):
     require(isinstance(recipe, dict), "流程必须是对象")
     require(
@@ -163,59 +225,7 @@ def _compile(cell, recipe):
         if "control" in op:
             validate_control(op)
             continue
-        is_transport = op.get("capability") == TRANSPORT_CAPABILITY
-        action_fields = (
-            {"source", "target"} if is_transport else {"location", "method_id"}
-        )
-        base_fields = {
-            "id",
-            "enabled",
-            "capability",
-            "device_id",
-            "estimated_duration_s",
-            "timeout_s",
-        }
-        require(set(op) <= base_fields | action_fields, "实验步骤包含不支持的字段")
-        require(isinstance(op.get("capability"), str), "请选择实验能力")
-        if not op.get("enabled", True):
-            continue
-        fields = (
-            ("device_id", "source", "target")
-            if is_transport
-            else ("device_id", "location")
-        )
-        for field in fields:
-            require(isinstance(op.get(field, ""), str), f"{field} 必须是字符串")
-        for field in ("estimated_duration_s", "timeout_s"):
-            number = op.get(field)
-            require(
-                type(number) in (int, float)
-                and math.isfinite(number)
-                and 0 < number <= 86400,
-                "时长必须大于 0 且不超过 86400 秒",
-            )
-        require(
-            op["timeout_s"] >= op["estimated_duration_s"], "超时时间不能小于预计时长"
-        )
-        if is_transport:
-            name = f"机械臂步骤 {op['id']}"
-            require(
-                op.get("device_id", "") in ("", robot_id), f"{name}：请选择工作站机械臂"
-            )
-            require(
-                op.get("target") in reachable | {NEXT_DEVICE, FINAL_LOCATION},
-                f"{name}：请选择可达的目标板位",
-            )
-            require(
-                not op.get("source") or op["source"] in reachable,
-                f"{name}：源板位不可达",
-            )
-        elif op["capability"] != "identity.scan":
-            require(
-                isinstance(op.get("method_id"), str)
-                and 0 < len(op["method_id"].strip()) <= 200,
-                "请填写方法标识（最多 200 字）",
-            )
+        _validate_action_fields(op, robot_id, reachable)
 
     program = parse_program(list(operations.values()))
     plans = {

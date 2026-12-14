@@ -1,6 +1,6 @@
 """SQLite persistence and an OS-released local controller lock."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -21,6 +21,24 @@ def encode(value):
 
 def digest(value):
     return hashlib.sha256(encode(value).encode("utf-8")).hexdigest()
+
+
+def read_alarm_records(path):
+    """Read archived alarms without acquiring a controller lock or migrating the batch."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        occurred = {
+            json.loads(body).get("command_id"): utc
+            for utc, body in db.execute("SELECT utc,body FROM events WHERE kind='blocked' ORDER BY seq")
+        }
+        return [
+            {"command_id": command_id, "reason": reason, "state": state,
+             "step_id": step_id, "run_id": run_id, "device_id": json.loads(step_body)["device_id"],
+             "occurred_at": occurred.get(command_id)}
+            for command_id, reason, state, step_id, run_id, step_body in db.execute("""
+                SELECT a.command_id,a.reason,a.state,s.id,s.run_id,s.body
+                FROM alarms a JOIN commands c ON c.id=a.command_id JOIN steps s ON s.id=c.step_id
+            """)
+        ]
 
 
 class DatabaseInUseError(RuntimeError):

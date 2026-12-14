@@ -38,6 +38,9 @@ class DriverBase:
 
     def __init__(self, config, refresh_data_cb=None):
         self.config = copy.deepcopy(config)
+        self.actions = dict(type(self).actions)
+        for action in self.config.get("custom_actions", []):
+            self.actions.setdefault(action["id"], "simulate_custom_action")
         self.device_name = self.config["id"]
         if not isinstance(self.device_name, str) or not self.device_name.strip():
             raise ValueError("Device id must be non-empty")
@@ -48,6 +51,11 @@ class DriverBase:
         self._initialized = False
         self._notification_error = None
         self._simulation_data = deque(maxlen=100)
+
+    def simulate_custom_action(self, params):
+        step = params["step"]
+        return {"operation": step["capability"], "data": {"completed": True,
+                "method_id": step["parameters"]["method_id"]}}
 
     def _check_name(self, device_name):
         if device_name != self.device_name:

@@ -1,6 +1,7 @@
 """Dependency, plate capacity and physical-route validation."""
 
 import math
+import re
 from collections import Counter, deque
 
 
@@ -128,6 +129,25 @@ def _schema(obj, name):
     require(obj.get("simulation_only") is True, "Only simulation_only=true supported")
 
 
+def normalize_custom_actions(actions):
+    require(isinstance(actions, list), "自定义能力必须是列表")
+    normalized = []
+    seen = set()
+    for action in actions:
+        require(isinstance(action, dict) and set(action) == {"id", "name"}, "自定义能力格式无效")
+        slug = action["id"]
+        name = action["name"]
+        require(isinstance(slug, str), "请填写能力标识")
+        slug = slug.strip().removeprefix("custom.")
+        require(re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", slug), "能力标识须以小写字母开头，最多 40 位字母、数字、下划线或连字符")
+        require(isinstance(name, str) and 0 < len(name.strip()) <= 100, "请填写动作名称（最多 100 字）")
+        capability = "custom." + slug
+        require(capability not in seen, "同一设备的能力标识不能重复")
+        seen.add(capability)
+        normalized.append({"id": capability, "name": name.strip()})
+    return normalized
+
+
 def validate_workcell(cell):
     _schema(cell, "workcell")
     require(
@@ -137,6 +157,7 @@ def validate_workcell(cell):
     devices = index(cell["devices"], "devices")
     locations = index(cell["locations"], "locations")
     resources = index(cell["resources"], "resources")
+    custom_names = {}
     for device in devices.values():
         require(device["driver"] == "simulated", "Real drivers are not supported")
         require(
@@ -146,6 +167,21 @@ def validate_workcell(cell):
             isinstance(device["capabilities"], list) and device["capabilities"],
             "Capabilities required",
         )
+        actions = device.get("custom_actions", [])
+        require(normalize_custom_actions(actions) == actions, "自定义能力必须使用规范的标识和名称")
+        require(
+            {cap for cap in device["capabilities"] if isinstance(cap, str) and cap.startswith("custom.")}
+            == {action["id"] for action in actions},
+            "自定义能力与动作配置不一致",
+        )
+        if device.get("kind") == "custom":
+            model = device.get("model_name")
+            require(isinstance(model, str) and 0 < len(model.strip()) <= 100, "请填写自定义型号名称（最多 100 字）")
+            require(actions and device["capabilities"] == [action["id"] for action in actions],
+                    "自定义模拟设备须配置自定义能力")
+        for action in actions:
+            require(custom_names.setdefault(action["id"], action["name"]) == action["name"],
+                    f"能力 {action['id']} 已使用其他动作名称")
         require(
             isinstance(device["plate_types"], list) and device["plate_types"],
             "Plate types required",

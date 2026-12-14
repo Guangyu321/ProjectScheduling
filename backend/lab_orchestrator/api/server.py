@@ -154,11 +154,15 @@ def create_server(service, port=8765, frontend_origins=None):
                     return self.send(200, service.call("state"))
                 if path == "/api/v1/history":
                     return self.send(200, service.call("history"))
+                if path == "/api/v1/alarms/history":
+                    return self.send(200, service.call("alarm_history"))
                 if path == "/api/v1/drivers":
                     return self.send(200, service.call("drivers"))
                 if path == "/api/v1/recipes":
                     return self.send(200, service.call("recipes"))
                 parts = [unquote(part) for part in path.split("/") if part]
+                if len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "debug":
+                    return self.send(200, service.call("debug_device", device_id=parts[3]))
                 if len(parts) == 4 and parts[:3] == ["api", "v1", "devices"]:
                     return self.send(200, service.call("device", device_id=parts[3]))
                 self.send(404, {"error": "Not found"})
@@ -194,6 +198,10 @@ def create_server(service, port=8765, frontend_origins=None):
                 if not isinstance(payload, dict):
                     raise ValueError("Body must be a JSON object")
                 parts = [unquote(p) for p in urlsplit(self.path).path.split("/") if p]
+                if len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "debug":
+                    if set(payload) != {"capability", "parameter_value", "input_data", "expected_revision"}:
+                        raise ValueError("设备调试请求字段无效")
+                    return self.send(200, service.call("debug_device", device_id=parts[3], submission=payload))
                 if parts == ["api", "v1", "runs"]:
                     if set(payload) - {
                         "actor",
@@ -240,6 +248,10 @@ def create_server(service, port=8765, frontend_origins=None):
                     if set(payload) != {"recipe"}:
                         raise ValueError("Preview requires only recipe")
                     return self.send(200, service.call("preview_recipe", **payload))
+                if parts == ["api", "v1", "recipes", "validate-action"]:
+                    if set(payload) != {"step"}:
+                        raise ValueError("请提交一个自定义动作")
+                    return self.send(200, service.call("validate_custom_action", **payload))
                 if parts == ["api", "v1", "recipes"]:
                     if set(payload) != {"recipe", "actor", "expected_version"}:
                         raise ValueError(

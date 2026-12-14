@@ -1,5 +1,6 @@
 """Explicit device kinds; no imports derived from user-supplied strings."""
 
+from .driver_base import DriverBase
 from .robot import RobotDriver
 from .liquid_handler import LiquidHandlerDriver
 from .sealer import SealerDriver
@@ -22,6 +23,7 @@ DEVICE_TYPES = {
     "fluorometer": FluorometerDriver,
     "centrifuge": CentrifugeDriver,
     "scanner": ScannerDriver,
+    "custom": DriverBase,
 }
 
 

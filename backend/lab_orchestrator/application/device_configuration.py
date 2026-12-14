@@ -6,7 +6,7 @@ import re
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from ..workflows.validation import require
+from ..workflows.validation import normalize_custom_actions, require
 from .station import DEVICE_NAMES, numbered_devices
 
 
@@ -36,14 +36,16 @@ def device_profiles(example):
 
 
 def profile_options(example):
-    return [
+    profiles = [
         {
             "kind": kind,
             "name": DEVICE_NAMES.get(kind, kind),
             "slot_count": len(device_slots(example, device["id"])),
+            "capabilities": device["capabilities"],
         }
         for kind, device in device_profiles(example).items()
     ]
+    return [*profiles, {"kind": "custom", "name": "自定义模拟设备", "slot_count": 1, "capabilities": []}]
 
 
 def device_resources(cell, device_id):
@@ -171,7 +173,7 @@ def change_device(cell, example, action, device_id, values):
             },
         }
 
-    fields = {"number", "physical_location", "protocol", "state", "slots"}
+    fields = {"number", "physical_location", "protocol", "state", "slots", "model_name", "custom_actions"}
     require(
         isinstance(values, dict)
         and not values.keys() - (fields | ({"kind"} if action == "create" else set())),
@@ -180,8 +182,13 @@ def change_device(cell, example, action, device_id, values):
     if action == "create":
         kind = values.get("kind")
         profiles = device_profiles(example)
-        require(isinstance(kind, str) and kind in profiles, "请选择设备型号")
-        profile = profiles[kind]
+        require(isinstance(kind, str) and (kind in profiles or kind == "custom"), "请选择设备型号")
+        if kind == "custom":
+            plate_types = sorted({plate_type for device in example["devices"] for plate_type in device["plate_types"]})
+            profile = {"id": "custom", "kind": "custom", "capabilities": [], "plate_types": plate_types,
+                       "state": "idle", "driver": "simulated"}
+        else:
+            profile = profiles[kind]
         prefix = re.sub(r"[_-]\d+$", "", profile["id"])
     else:
         kind = previous["kind"]
@@ -218,6 +225,23 @@ def change_device(cell, example, action, device_id, values):
         )
         previous = {**profile, "id": device_id, "instance_id": uuid4().hex}
     device = {**previous, "number": number}
+    if kind == "custom" or "model_name" in values:
+        model = values.get("model_name", device.get("model_name"))
+        require(kind == "custom" and isinstance(model, str) and 0 < len(model.strip()) <= 100,
+                "请填写自定义型号名称（最多 100 字）")
+        device["model_name"] = model.strip()
+    if "custom_actions" in values:
+        require(device_id != cell["transport"]["robot_id"], "工作站机械臂的能力固定")
+        actions = normalize_custom_actions(values["custom_actions"])
+        previous_actions = {item["id"] for item in previous.get("custom_actions", [])}
+        device["capabilities"] = [cap for cap in previous["capabilities"] if cap not in previous_actions]
+        device["capabilities"].extend(item["id"] for item in actions)
+        if actions:
+            device["custom_actions"] = actions
+        else:
+            device.pop("custom_actions", None)
+    if kind == "custom":
+        require(device.get("custom_actions"), "请至少为自定义设备添加一项能力")
     for field in ("physical_location", "protocol"):
         if field in values:
             text = values[field]
@@ -252,7 +276,7 @@ def change_device(cell, example, action, device_id, values):
         old_slots = device_slots(cell, device_id)
         records = values.get("slots")
         if "slots" not in values:
-            records = [
+            records = [{"reachable": True}] if kind == "custom" else [
                 {"reachable": slot["reachable"]}
                 for slot in device_slots(example, profile["id"])
             ]
