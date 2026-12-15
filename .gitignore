@@ -12,3 +12,4 @@ new-chat-1/*
 
 frontend/tests/*
 backend/tests/*
+.vscode/launch.json

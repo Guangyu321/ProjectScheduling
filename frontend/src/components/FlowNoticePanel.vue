@@ -1,13 +1,23 @@
 <script setup>
-import { ref } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 
 defineProps({ messages: { type: Array, required: true } });
 const emit = defineEmits(['clear', 'remove']);
 const expanded = ref(false);
+const panel = ref(null);
+
+function closeOnOutsideClick(event) {
+    if (expanded.value && !event.composedPath().includes(panel.value)) {
+        expanded.value = false;
+    }
+}
+
+onMounted(() => document.addEventListener('click', closeOnOutsideClick, true));
+onUnmounted(() => document.removeEventListener('click', closeOnOutsideClick, true));
 </script>
 
 <template>
-    <section class="flow-notices" aria-label="告警信息">
+    <section ref="panel" class="flow-notices" aria-label="告警信息">
         <h2 class="flow-notices-title">
             <button type="button" class="flow-notices-toggle" :aria-expanded="expanded"
                 aria-controls="flow-notices-content" @click="expanded = !expanded">

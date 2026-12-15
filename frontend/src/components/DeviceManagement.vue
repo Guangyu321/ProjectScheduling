@@ -13,7 +13,7 @@ const filter = ref('all');
 const editor = ref(null);
 const reading = ref(false);
 const canConfigure = computed(() => props.connected && !props.busy && !reading.value &&
-    ['empty', 'succeeded', 'cancelled'].includes(props.state?.state) && !props.state.locks.length);
+    ['empty', 'succeeded', 'partial', 'cancelled'].includes(props.state?.state) && !props.state.locks.length);
 const statusLabels = { idle: '在线', busy: '运行中', disabled: '已下线' };
 const kinds = {
     robot: '转运', liquid_handler: '液体处理', sealer: '封膜', peeler: '撕膜', shaker: '振荡',

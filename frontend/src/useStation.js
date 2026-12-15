@@ -4,11 +4,10 @@ import { bootstrapStation, request } from './api.js';
 export function useStation() {
     const bootstrap = shallowRef(null);
     const state = shallowRef(null);
-    const history = shallowRef([]);
     const notice = shallowRef(null);
     const connection = ref('连接中');
     const busy = ref(false);
-    const ended = computed(() => ['succeeded', 'cancelled', 'empty'].includes(state.value?.state));
+    const ended = computed(() => ['succeeded', 'partial', 'cancelled', 'empty'].includes(state.value?.state));
     const canCreate = computed(() => connection.value === '已连接' && ended.value && !busy.value && !state.value.locks.length);
     let pending = false;
     let generation = 0;
@@ -82,11 +81,6 @@ export function useStation() {
         }
     }
 
-    async function loadHistory() {
-        try { history.value = await request('/api/v1/history'); }
-        catch (error) { notify(error.message, true); }
-    }
-
     onMounted(() => {
         poll();
         interval = setInterval(poll, 1000);
@@ -95,5 +89,5 @@ export function useStation() {
         clearInterval(interval);
         generation++;
     });
-    return { bootstrap, state, history, notice, connection, busy, ended, canCreate, notify, act, loadHistory, refreshDevices: poll };
+    return { bootstrap, state, notice, connection, busy, ended, canCreate, notify, act, refreshDevices: poll };
 }

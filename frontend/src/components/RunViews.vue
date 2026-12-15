@@ -1,20 +1,24 @@
 <script setup>
-import { computed, ref, watch } from 'vue';
+import { computed, ref } from 'vue';
 import { deviceLabels, scenarios, stateLabel } from '../labels.js';
+import RecordQuery from './RecordQuery.vue';
 import ExecutionTimeline from './ExecutionTimeline.vue';
 
-const props = defineProps({ view: String, state: Object, history: Array });
+const props = defineProps({ view: String, state: Object });
 const deviceLabel = computed(() => deviceLabels(props.state?.devices));
-const emit = defineEmits(['refresh-history']);
-const filter = ref('');
+const history = ref([]);
+const filteredEvents = ref([]);
+const selectedRun = ref(null);
+const runStates = Object.fromEntries(['running','pausing','paused','blocked','cancelling','cancelled','succeeded','partial']
+    .map(state => [state, stateLabel(state)]));
+function inspect(row) {
+    selectedRun.value = row;
+    logTab.value = 'events';
+}
 const overviewTabs = [['gantt', '执行甘特图'], ['schedule', '调度状态']];
 const overviewTab = ref('gantt');
 const logTabs = [['history', '批次历史'], ['events', '执行日志']];
 const logTab = ref('history');
-
-watch(() => props.view === 'logs' && logTab.value === 'history', visible => {
-    if (visible) emit('refresh-history');
-});
 
 function focusTab(event, tabs, index) {
     const count = tabs.length;
@@ -30,8 +34,8 @@ const eventNames = {
     pause_requested: '请求暂停', resume_requested: '请求继续', cancel_requested: '请求取消', alarm_acknowledged: '报警已确认',
     recovery_resolved: '人工核实已记录', recovery_device_verified: '设备已提供完成证据', recovery_started: '启动状态核实',
     operator_recheck: '操作人重新核实', run_pausing: '等待在途动作完成', run_paused: '批次已暂停',
-    run_running: '批次继续运行', run_cancelled: '批次已取消', run_cancelling: '等待在途动作核实',
-    run_blocked: '批次等待核实', scheduling_blocked: '资源或板位阻塞'
+    run_running: '批次继续运行', run_cancelled: '批次已取消', run_cancelling: '等待在途动作核实', run_terminated: '批次已终止',
+    run_blocked: '批次等待核实', run_partial: '批次部分完成', scheduling_blocked: '资源或板位阻塞'
 };
 const waitReasons = {
     dependencies: '等待前置步骤', devices: '设备未就绪', resources: '等待资源释放',
@@ -57,8 +61,6 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
     hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23'
 });
 const formatTimestamp = timestamp => dateFormat.format(new Date(timestamp));
-const filteredEvents = computed(() => events.value.filter(event =>
-    (JSON.stringify(event) + ' ' + (eventNames[event.kind] || '')).toLowerCase().includes(filter.value.toLowerCase())));
 const steps = computed(() => new Map(props.state?.workflow.steps.map(step => [step.id, step])));
 const plates = computed(() => {
     const slots = new Map(props.state?.locations.map(location => [location.id, location.device_id]));
@@ -158,13 +160,15 @@ function waitingFor(entry) {
         </div>
 
         <section v-show="logTab === 'history'" id="view-history" class="card" role="tabpanel" aria-labelledby="log-tab-history">
-            <div class="card-title"><h2>批次历史</h2><button id="refresh-history" type="button" @click="emit('refresh-history')">刷新</button></div>
-            <p class="muted">每个批次独立保存。批次结束并完成资源核实后，可以开始下一批。</p>
+            <h2>批次历史</h2>
+            <RecordQuery endpoint="history" :active="view === 'logs' && logTab === 'history'"
+                :states="runStates" placeholder="批次、流程名称或场景" refresh-id="refresh-history"
+                :refresh-key="state?.run_id + state?.state" @rows="history = $event" />
             <div class="table-scroll"><table>
                 <thead><tr><th>批次</th><th>创建时间</th><th>流程 / 场景</th><th>状态</th><th>完成步骤</th><th>虚拟时间</th></tr></thead>
                 <tbody id="history-rows">
                     <tr v-for="row in history" :key="row.run_id">
-                        <td>{{ row.run_id.slice(0, 8) }}</td><td>{{ new Date(row.created_at).toLocaleString() }}</td>
+                        <td><button type="button" :title="row.run_id" @click="inspect(row)">{{ row.run_id.slice(0, 8) }} · 日志</button></td><td>{{ new Date(row.created_at).toLocaleString() }}</td>
                         <td>{{ row.workflow_name || '标准双板实验' }}{{ row.workflow_version ? ' · v' + row.workflow_version : '' }}<br><small class="muted">{{ scenarios[row.scenario] }}</small></td>
                         <td>{{ stateLabel(row.state) || '已创建' }}</td><td>{{ row.completed ?? 0 }} / {{ row.total ?? 0 }}</td><td>{{ row.sim_time ?? 0 }}s</td>
                     </tr>
@@ -174,14 +178,17 @@ function waitingFor(entry) {
         </section>
 
         <section v-show="logTab === 'events'" id="view-events" class="card" role="tabpanel" aria-labelledby="log-tab-events">
-            <div class="card-title"><h2>执行审计日志</h2>
-                <label>筛选 <input id="event-filter" v-model="filter" placeholder="事件、步骤或操作人"></label></div>
+            <h2>执行审计日志</h2>
+            <RecordQuery endpoint="events" :active="view === 'logs' && logTab === 'events'" :kinds="eventNames"
+                :run-id="selectedRun?.run_id" :run-created-at="selectedRun?.created_at" :refresh-key="state?.run_id + '-' + state?.events.length"
+                placeholder="批次、步骤或操作人" @rows="filteredEvents = $event" @clear-run="selectedRun = null" />
             <div class="table-scroll"><table>
-                <thead><tr><th>序号</th><th>虚拟时间</th><th>事件</th><th>对象</th><th>详情</th></tr></thead>
+                <thead><tr><th>批次</th><th>时间</th><th>序号</th><th>虚拟时间</th><th>事件</th><th>对象</th><th>详情</th></tr></thead>
                 <tbody id="event-rows">
-                    <tr v-for="event in filteredEvents" :key="event.seq"><td>{{ event.seq }}</td><td>{{ event.sim_time }}s</td>
+                    <tr v-for="event in filteredEvents" :key="event.run_id + event.seq"><td :title="event.run_id">{{ event.run_id.slice(0, 8) }}</td>
+                        <td>{{ formatTimestamp(event.utc) }}</td><td>{{ event.seq }}</td><td>{{ event.sim_time }}s</td>
                         <td>{{ eventNames[event.kind] || event.kind }}</td><td>{{ event.subject }}</td><td class="details">{{ JSON.stringify(event.body) }}</td></tr>
-                    <tr v-if="!filteredEvents.length"><td colspan="5" class="empty">没有匹配的记录</td></tr>
+                    <tr v-if="!filteredEvents.length"><td colspan="7" class="empty">没有匹配的记录</td></tr>
                 </tbody>
             </table></div>
         </section>

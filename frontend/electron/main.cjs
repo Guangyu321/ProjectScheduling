@@ -6,9 +6,9 @@ const origin = 'labflow://app';
 const assets = path.join(__dirname, '..', 'dist');
 const assetTypes = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
 const apiPaths = {
-    GET: [/^\/api\/v1\/(?:bootstrap|state|history|alarms\/history|recipes|drivers)$/, /^\/api\/v1\/devices\/[^/]+(?:\/debug)?$/],
+    GET: [/^\/api\/v1\/(?:bootstrap|state|history|events|alarms\/(?:live|history)|devices|simulations|recipes|recipes\/(?:catalog|draft)|drivers)$/, /^\/api\/v1\/devices\/[^/]+(?:\/debug)?$/],
     POST: [
-        /^\/api\/v1\/(?:recipes(?:\/(?:preview|validate-action|rename|delete))?|runs(?:\/[a-z0-9-]+\/(?:pause|resume|cancel|recover))?|alarms\/[a-z0-9-]+\/acknowledge|recoveries\/[a-z0-9-]+\/resolve)$/i,
+        /^\/api\/v1\/(?:recipes(?:\/(?:draft|preview|validate-action|save-action|rename|delete))?|simulations(?:\/(?:update|delete))?|runs(?:\/[a-z0-9-]+\/(?:pause|resume|cancel|terminate|recover))?|alarms\/[a-z0-9-]+\/acknowledge|recoveries\/[a-z0-9-]+\/(?:resolve|handle))$/i,
         /^\/api\/v1\/devices(?:\/[^/]+\/(?:availability|configuration|delete|debug))?$/
     ]
 };
@@ -46,7 +46,7 @@ async function forward(request, pathname, api) {
         };
     }
     try {
-        const upstream = await fetch(api + pathname, options);
+        const upstream = await fetch(api + pathname + new URL(request.url).search, options);
         if (!upstream.headers.get('Content-Type')?.includes('application/json')) {
             return jsonError(502, '工作站 API 返回了无法识别的响应。');
         }
@@ -61,7 +61,7 @@ async function forward(request, pathname, api) {
 
 async function handleRequest(request, api) {
     const url = new URL(request.url);
-    if (url.host !== 'app' || url.username || url.password || url.search) return jsonError(404, '页面不存在。');
+    if (url.host !== 'app' || url.username || url.password || (url.search && (request.method !== 'GET' || !url.pathname.startsWith('/api/')))) return jsonError(404, '页面不存在。');
     const pathname = url.pathname;
     if (pathname.startsWith('/api/')) return forward(request, pathname, api);
     if (request.method !== 'GET') return jsonError(405, '不支持此请求。');

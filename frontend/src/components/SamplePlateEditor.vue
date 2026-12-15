@@ -4,6 +4,8 @@ import { computed, ref, watch } from 'vue';
 const props = defineProps({ plates: Array, locations: Array, devices: Array, plateTypes: Array });
 const emit = defineEmits(['change']);
 
+const details = ref(null);
+const summary = ref(null);
 const selected = ref(0);
 const quantity = ref(1);
 const query = ref('');
@@ -112,11 +114,18 @@ function remove() {
     if (nearest) selected.value = nearest.index > selected.value ? nearest.index - 1 : nearest.index;
     else selected.value = Math.max(0, Math.min(selected.value, next.length - 1));
 }
+
+function open() {
+    details.value.open = true;
+    summary.value.focus();
+}
+
+defineExpose({ open });
 </script>
 
 <template>
-    <details class="flow-plate-settings">
-        <summary>样品板与起止位置（{{ plates.length }}）</summary>
+    <details ref="details" class="flow-plate-settings">
+        <summary ref="summary">样品板与起止位置（{{ plates.length }}）</summary>
         <div class="plate-tools flow-fields">
             <label>查询样品板<input v-model="query" type="search" placeholder="板标识、条码或板位"></label>
             <div class="plate-add"><label>添加数量<input v-model.number="quantity" type="number" min="1" step="1"></label>

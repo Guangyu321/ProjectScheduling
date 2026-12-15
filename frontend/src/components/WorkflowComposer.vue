@@ -8,8 +8,8 @@ import SamplePlateEditor from './SamplePlateEditor.vue';
 import WorkflowActionFields from './WorkflowActionFields.vue';
 import WorkflowStepList from './WorkflowStepList.vue';
 
-const props = defineProps({ bootstrap: Object, devices: Array, actor: Function, notify: Function, showSettings: Boolean });
-const emit = defineEmits(['ready', 'open-run', 'navigate']);
+const props = defineProps({ bootstrap: Object, devices: Array, actor: Function, notify: Function, active: Boolean });
+const emit = defineEmits(['ready', 'open-run']);
 const key = 'labflow.recipe-draft.v1';
 const actionLibraryKey = 'labflow.custom-actions.v1';
 const draft = ref(null);
@@ -17,6 +17,7 @@ const baseVersion = ref(0);
 const dirty = ref(false);
 const working = ref(false);
 const records = shallowRef([]);
+const exampleErrors = shallowRef([]);
 const selected = ref('');
 const preview = shallowRef(null);
 const previewSummary = computed(() => {
@@ -27,6 +28,7 @@ const previewSummary = computed(() => {
     return `预演通过：${summary.plates} 块板，共 ${summary.steps} 个执行步骤（设备 ${processes}，转运 ${summary.transports}），预计 ${duration} 秒。`;
 });
 const fileInput = ref(null);
+const samplePlateEditor = ref(null);
 const stepList = ref(null);
 const manualActionDialog = ref(null);
 const manualAction = ref(null);
@@ -49,16 +51,16 @@ const catalog = computed(() => props.bootstrap?.operation_catalog ?? []);
 const locations = computed(() => cell.value?.locations.filter(location =>
     cell.value.transport.reachable_locations.includes(location.id)) ?? []);
 const plateTypes = computed(() => [...new Set(locations.value.flatMap(location => location.plate_types))]);
-const status = computed(() => {
-    if (!draft.value) return '';
-    if (dirty.value) return '未保存的修改' + (baseVersion.value ? ' · 基于 v' + baseVersion.value : '');
-    if (draft.value.id.startsWith('builtin_')) return '内置模板 · 可另存';
-    return baseVersion.value ? '已保存 · v' + baseVersion.value : '新流程草稿';
-});
 const copy = value => JSON.parse(JSON.stringify(value));
 const freshId = prefix => prefix + '_' + crypto.randomUUID().replaceAll('-', '').slice(0, 12);
 const recordKey = record => `${record.recipe.id}@${record.recipe.version}`;
 const selectedTemplate = computed(() => records.value.find(record => recordKey(record) === selected.value));
+const draftStatus = ref('');
+const simulationSearch = ref('');
+const simulationKey = ref('');
+const simulations = computed(() => records.value.filter(r => r.builtin &&
+    [r.recipe.name, r.recipe.id].some(v => v.toLowerCase().includes(simulationSearch.value.trim().toLowerCase()))));
+const simulation = computed(() => simulations.value.find(r => recordKey(r) === simulationKey.value));
 const templateTitles = { rename: '重命名模板', copy: '保存模板副本', delete: '删除模板' };
 const operation = capability => catalog.value.find(item => item.capability === capability);
 const label = capability => operation(capability)?.label || capability;
@@ -89,24 +91,38 @@ function readCustomActions() {
     }
 }
 
-function persist() {
-    try { localStorage.setItem(key, JSON.stringify({ draft: draft.value, baseVersion: baseVersion.value, dirty: dirty.value })); }
-    catch { /* Saved templates remain available. */ }
+let writes = Promise.resolve();
+let revision = 0;
+function persist(operation = 'edit') {
+    const version = ++revision;
+    const data = { draft: copy(draft.value), baseVersion: baseVersion.value, dirty: dirty.value };
+    draftStatus.value = '正在保存草稿…';
+    writes = writes.then(async () => {
+        try {
+            if (operation === 'edit' && version < revision) return;
+            await request('/api/v1/recipes/draft', { actor: props.actor(), operation, data });
+            if (version === revision) draftStatus.value = '草稿已保存至数据库';
+        } catch (error) {
+            draftStatus.value = '草稿未同步，请重试';
+            props.notify('草稿同步失败：' + error.message, true);
+        }
+    });
+    return writes;
 }
 
-function adopt(recipe, version = 0, modified = true) {
+function adopt(recipe, version = 0, modified = true, operation = 'edit') {
     draft.value = copy(recipe);
     baseVersion.value = version;
     dirty.value = modified;
     selectNode(null);
     stepList.value?.reveal(startId);
-    persist();
+    persist(typeof operation === 'string' ? operation : 'edit');
     preview.value = null;
 }
 
-function changed() {
+function changed(operation = 'edit') {
     dirty.value = true;
-    persist();
+    persist(typeof operation === 'string' ? operation : 'edit');
     preview.value = null;
 }
 
@@ -116,18 +132,30 @@ function latestTemplate(id) {
 }
 
 async function reloadTemplates() {
-    records.value = await request('/api/v1/recipes');
+    const catalog = await request('/api/v1/recipes/catalog');
+    records.value = catalog.records;
+    if (!simulation.value) simulationKey.value = simulations.value[0] ? recordKey(simulations.value[0]) : '';
+    exampleErrors.value = catalog.errors;
     if (!records.value.some(record => recordKey(record) === selected.value)) {
         selected.value = records.value[0] ? recordKey(records.value[0]) : '';
     }
 }
 
+watch(() => props.active, async active => {
+    if (!active || !draft.value) return;
+    try { await reloadTemplates(); }
+    catch (error) { props.notify('无法读取已保存模板：' + error.message, true); }
+});
+
 watch(() => props.bootstrap, async bootstrap => {
     if (!bootstrap) return;
     if (!draft.value) {
+        const library = new Map(customActions.value.map(item => [item.id, item]));
+        for (const item of bootstrap.custom_actions ?? []) library.set(item.id, item);
+        customActions.value = [...library.values()];
         draft.value = copy(bootstrap.default_recipe);
         try {
-            const saved = JSON.parse(localStorage.getItem(key));
+            const saved = bootstrap.draft ?? JSON.parse(localStorage.getItem(key));
             if (saved?.draft && typeof saved.draft.name === 'string' && typeof saved.draft.id === 'string' &&
                 Array.isArray(saved.draft.operations) && saved.draft.operations.every(item => typeof item?.capability === 'string' || typeof item?.control === 'string') &&
                 Array.isArray(saved.draft.plates) && saved.draft.plates.every(item => typeof item?.id === 'string')) {
@@ -138,11 +166,13 @@ watch(() => props.bootstrap, async bootstrap => {
                     draft.value = saved.draft;
                     baseVersion.value = saved.baseVersion || 0;
                     dirty.value = Boolean(saved.dirty);
+                    if (!bootstrap.draft) persist();
                 }
             }
         } catch { /* The default recipe remains available. */ }
         records.value = [{ recipe: bootstrap.default_recipe, builtin: true }];
-        selected.value = recordKey(records.value[0]);
+        selected.value = recordKey({ recipe: draft.value });
+        if (draft.value.id.startsWith('builtin_')) simulationKey.value = selected.value;
     }
     const builtin = bootstrap.default_recipe;
     if (!dirty.value && builtin.id.startsWith('builtin_') && draft.value.id === builtin.id && draft.value.version < builtin.version) {
@@ -208,11 +238,8 @@ async function saveManualAction() {
     savingAction.value = true;
     manualActionError.value = '';
     try {
-        const result = await request('/api/v1/recipes/validate-action', { step });
-        const nextActions = [...customActions.value, result.step];
-        try { localStorage.setItem(actionLibraryKey, JSON.stringify(nextActions)); }
-        catch { throw new Error('无法保存到本机动作库，请检查浏览器存储空间。'); }
-        customActions.value = nextActions;
+        const result = await request('/api/v1/recipes/save-action', { step });
+        customActions.value = [...customActions.value, result.step];
         search.value = '';
         previewPaletteNode(result.step.id);
         closeManualAction();
@@ -325,13 +352,14 @@ function load() {
         const record = records.value.find(item => recordKey(item) === id);
         if (!record) throw new Error('未找到模板，请刷新后重试。');
         selected.value = id;
-        adopt(record.recipe, record.builtin ? 0 : record.recipe.version, false);
+        adopt(record.recipe, record.builtin ? 0 : record.recipe.version, false, 'load');
+        if (record.builtin) simulationKey.value = id;
     });
 }
 
 function blank() {
     adopt({ ...copy(props.bootstrap.default_recipe), id: freshId('recipe'), name: '新实验流程',
-        version: 1, execution_mode: 'serial', operations: [] });
+        version: 1, execution_mode: 'serial', operations: [] }, 0, true, 'new');
 }
 
 function openTemplateAction(mode) {
@@ -365,7 +393,7 @@ function manageTemplate() {
             if (!name) throw new Error('请填写模板名称。');
             const saved = mode === 'rename'
                 ? await request('/api/v1/recipes/rename', { ...identity, name })
-                : await request('/api/v1/recipes', { recipe: { ...recipe, name, id: freshId('recipe'), version: 1 }, actor, expected_version: 0 });
+                : await request('/api/v1/recipes', { recipe: { ...recipe, name, id: freshId('recipe'), version: 1 }, actor, expected_version: 0, operation: 'copy' });
             if (mode === 'rename' && draft.value.id === recipe.id && baseVersion.value === latestVersion) {
                 const current = dirty.value ? { ...draft.value, name, version: saved.recipe.version } : saved.recipe;
                 adopt(current, saved.recipe.version, dirty.value);
@@ -385,7 +413,7 @@ function savedAt(record) {
 function clearSteps() {
     draft.value.operations = [];
     selectNode(null);
-    changed();
+    changed('clear');
     clearDialog.value.close();
 }
 
@@ -411,7 +439,7 @@ function save(asNew) {
             expected = 0;
         }
         const saved = await request('/api/v1/recipes', { recipe, actor: props.actor(), expected_version: expected });
-        adopt(saved.recipe, saved.recipe.version, false);
+        adopt(saved.recipe, saved.recipe.version, false, asNew ? 'copy' : 'save');
         await reloadTemplates();
         selected.value = recordKey(saved);
         props.notify(`流程“${saved.recipe.name}”已保存为 v${saved.recipe.version}。`);
@@ -427,14 +455,51 @@ function importRecipe(event) {
         if (file.size > 1024 * 1024) throw new Error('流程文件不能超过 1 MiB。');
         const data = JSON.parse(await file.text());
         const report = await request('/api/v1/recipes/preview', { recipe: data });
-        adopt({ ...data, id: freshId('recipe'), version: 1 });
+        adopt({ ...data, id: freshId('recipe'), version: 1 }, 0, true, 'import');
         preview.value = report;
         props.notify(previewSummary.value);
         props.notify('流程已导入为新草稿，可以修改或保存为模板。');
     });
 }
 
-function runOptions() {
+function exportRecipe() {
+    downloadJson(draft.value, draft.value.id + '.json');
+    persist('export');
+}
+
+function manageSimulation(mode) {
+    return perform(async () => {
+        const target = simulation.value?.recipe;
+        if (mode !== 'create' && !target) throw new Error('请选择模拟流程');
+        if (mode === 'load') {
+            selected.value = simulationKey.value;
+            adopt(target, 0, false, 'load');
+            return;
+        }
+        const body = { actor: props.actor(), expected_version: 0 };
+        if (mode !== 'create') {
+            const verb = mode === 'delete' ? '删除' : '用当前草稿更新';
+            if (!window.confirm('确认' + verb + '模拟流程「' + target.name + '」v' + target.version + '？')) return;
+            body.recipe_id = target.id;
+            body.expected_version = target.version;
+        }
+        if (mode !== 'delete') body.recipe = copy(draft.value);
+        const path = '/api/v1/simulations' + (mode === 'create' ? '' : '/' + mode);
+        const saved = await request(path, body);
+        simulationSearch.value = '';
+        await reloadTemplates();
+        if (mode !== 'delete') {
+            selected.value = simulationKey.value = recordKey(saved);
+            adopt(saved.recipe, 0, false, 'save');
+        } else if (draft.value.id === target.id && draft.value.version === target.version) {
+            adopt({ ...draft.value, id: freshId('recipe'), version: 1 });
+        }
+        props.notify(mode === 'delete' ? '模拟流程已删除，已有批次不受影响。' : '模拟流程已保存，可在新建模拟批次中选择。');
+    });
+}
+
+async function runOptions() {
+    await reloadTemplates();
     function createOption(id, title, recipe, modified = false) {
         const frozen = copy(recipe);
         return {
@@ -443,10 +508,12 @@ function runOptions() {
             snapshot: () => modified ? { ...copy(frozen), id: freshId('draft'), version: 1 } : copy(frozen)
         };
     }
-    return [
-        ...records.value.map(record => createOption(recordKey(record), `${record.recipe.name} · v${record.recipe.version}`, record.recipe)),
-        createOption('__draft', '当前编排内容' + (dirty.value ? '（未保存）' : ''), draft.value, dirty.value)
-    ];
+    const options = records.value.map(record => {
+        const title = `${record.recipe.name} · v${record.recipe.version}` + (record.builtin ? '（模拟流程）' : '');
+        return createOption(recordKey(record), title, record.recipe);
+    });
+    options.push(createOption('__draft', '当前编排内容' + (dirty.value ? '（未保存）' : ''), draft.value, dirty.value));
+    return { options, errors: exampleErrors.value };
 }
 
 defineExpose({ runOptions });
@@ -457,34 +524,22 @@ defineExpose({ runOptions });
         <p v-if="!draft" class="card muted">工作站连接后可以编辑流程。</p>
         <fieldset v-else class="flow-editor" :disabled="working">
             <div class="flow-toolbar">
-                <div class="flow-toolbar-left">
-                    <div class="flow-meta" :title="draft.name">
-                        <span>流程模板 · {{ draft.name }} · v{{ draft.version }}</span>
-                        <span id="recipe-status" class="flow-status" :class="{ modified: dirty }">{{ status }}</span>
-                    </div>
-                </div>
-                <div class="flow-actions">
-                    <button id="save-recipe" type="button" class="flow-primary" @click="save(false)"><span aria-hidden="true">▣</span> 保存流程</button>
-                    <template v-if="!showSettings">
-                        <button id="validate-recipe" type="button" @click="previewDraft(false)"><span aria-hidden="true">☑</span> 校验</button>
-                        <button id="run-recipe" type="button" class="flow-primary" @click="emit('open-run', '__draft')"><span aria-hidden="true">▷</span> 运行流程</button>
-                        <button id="preview-recipe" type="button" @click="previewDraft()"><span aria-hidden="true">↻</span> 仿真预览</button>
-                        <button id="export-recipe" type="button" @click="downloadJson(draft, draft.id + '.json')"><span aria-hidden="true">↓</span> 导出流程</button>
-                        <button id="import-recipe" type="button" @click="fileInput.click()">导入流程</button>
-                        <button id="clear-flow" type="button" class="flow-ghost" :disabled="!draft.operations.length" @click="clearDialog.showModal()">清空步骤</button>
-                    </template>
-                    <input id="recipe-file" ref="fileInput" type="file" accept=".json,application/json" hidden @change="importRecipe">
-                </div>
+                <small v-if="draftStatus" role="status">{{ draftStatus }}</small>
+                <button v-if="draftStatus.includes('未同步')" type="button" @click="persist()">重试同步</button>
+                <button id="save-recipe" type="button" class="flow-primary" @click="save(false)"><span aria-hidden="true">▣</span> 保存流程</button>
+                <button id="validate-recipe" type="button" @click="previewDraft(false)"><span aria-hidden="true">☑</span> 校验</button>
+                <button id="run-recipe" type="button" class="flow-primary" @click="emit('open-run', '__draft')"><span aria-hidden="true">▷</span> 运行流程</button>
+                <button id="preview-recipe" type="button" @click="previewDraft()"><span aria-hidden="true">↻</span> 仿真预览</button>
             </div>
-            <section v-show="showSettings" id="flow-settings-panel" class="flow-settings-panel"
-                aria-labelledby="page-name" @keydown.esc.prevent="emit('navigate', 'composer')">
+            <section id="flow-settings-panel" class="flow-settings-panel" aria-label="流程设置">
                 <div class="flow-settings-form">
                     <div class="flow-fields">
                         <label>已保存模板<select id="recipe-template" v-model="selected">
                             <option v-for="record in records" :key="recordKey(record)" :value="recordKey(record)">
-                                {{ record.recipe.name }} · v{{ record.recipe.version }}{{ record.builtin ? '（内置）' : '' }}
+                                {{ record.recipe.name }} · v{{ record.recipe.version }}{{ record.builtin ? '（示例）' : '' }}
                             </option>
                         </select></label>
+                        <p v-for="error in exampleErrors" :key="error" class="flow-feedback error" role="alert">示例未加载 · {{ error }}</p>
                         <div class="flow-property-actions">
                             <button id="load-recipe" type="button" :disabled="!selected" @click="load">加载模板</button>
                             <button id="rename-template" type="button" :disabled="!selectedTemplate || selectedTemplate.builtin" @click="openTemplateAction('rename')">重命名</button>
@@ -496,19 +551,41 @@ defineExpose({ runOptions });
                             <button id="blank-recipe" type="button" @click="blank">新建流程</button>
                             <button id="save-recipe-as" type="button" @click="save(true)">另存当前草稿</button>
                         </div>
+                        <div class="flow-property-actions">
+                            <button id="export-recipe" type="button" @click="exportRecipe"><span aria-hidden="true">↓</span> 导出流程</button>
+                            <button id="import-recipe" type="button" @click="fileInput.click()">导入流程</button>
+                            <button id="clear-flow" type="button" class="flow-ghost" :disabled="!draft.operations.length" @click="clearDialog.showModal()">清空步骤</button>
+                            <input id="recipe-file" ref="fileInput" type="file" accept=".json,application/json" hidden @change="importRecipe">
+                        </div>
                     </div>
                     <div class="flow-fields">
                         <label>流程名称<input id="recipe-name" v-model="draft.name" maxlength="100" @input="changed"></label>
                         <label>多板执行方式<select id="execution-mode" v-model="draft.execution_mode" @change="changed">
                             <option value="serial">逐板执行</option><option value="parallel">交错执行</option>
                         </select></label>
+                        <div class="simulation-library">
+                            <label>模拟流程<input type="search" id="simulation-search" v-model="simulationSearch"
+                                placeholder="搜索名称或编号" @input="simulationKey = ''"></label>
+                            <select id="simulation-select" aria-label="选择模拟流程" v-model="simulationKey">
+                                <option value="">{{ simulations.length ? '请选择模拟流程' : '无匹配流程' }}</option>
+                                <option v-for="row in simulations" :key="recordKey(row)" :value="recordKey(row)">
+                                    {{ row.recipe.name }} · v{{ row.recipe.version }}
+                                </option>
+                            </select>
+                            <div class="flow-property-actions">
+                                <button type="button" id="simulation-load" :disabled="!simulation" @click="manageSimulation('load')">加载</button>
+                                <button type="button" id="simulation-create" @click="manageSimulation('create')">草稿另存为模拟流程</button>
+                                <button type="button" id="simulation-update" :disabled="!simulation" @click="manageSimulation('update')">用草稿更新</button>
+                                <button type="button" id="simulation-delete" class="danger" :disabled="!simulation" @click="manageSimulation('delete')">删除</button>
+                            </div>
+                        </div>
                     </div>
                 </div>
-                <SamplePlateEditor :plates="draft.plates" :locations="locations" :devices="cell?.devices ?? []"
+                <SamplePlateEditor ref="samplePlateEditor" :plates="draft.plates" :locations="locations" :devices="cell?.devices ?? []"
                     :plate-types="plateTypes" @change="updatePlates" />
             </section>
 
-            <div v-show="!showSettings" class="flow-designer">
+            <div class="flow-designer">
                 <aside id="flow-palette" class="flow-palette" aria-label="节点库">
                     <label class="flow-search"><span class="flow-visually-hidden">搜索节点</span>
                         <input v-model="search" type="search" placeholder="搜索节点"></label>
@@ -584,7 +661,7 @@ defineExpose({ runOptions });
                         <template v-else-if="selectedNode">
                             <h3>{{ selectedNode === startId ? '开始' : '结束' }}</h3>
                             <p class="muted">{{ selectedNode === startId ? '创建批次后从样品板的初始位置开始执行。' : '流程结束时核对最终板位。如需移板，请在结束前添加机械臂转运。' }}</p>
-                            <button type="button" @click="emit('navigate', 'flow-settings')">配置样品板</button>
+                            <button type="button" @click="samplePlateEditor.open()">配置样品板</button>
                         </template>
                         <p v-else class="flow-property-hint">选择执行步骤，配置设备参数或控制条件。</p>
                     </div>
@@ -638,3 +715,9 @@ defineExpose({ runOptions });
         </fieldset>
     </section>
 </template>
+
+<style scoped>
+.simulation-library { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.4fr); align-items:end; gap:8px; }
+.simulation-library select { width:100%; min-width:0; }
+.simulation-library .flow-property-actions { grid-column:1 / -1; flex-wrap:wrap; }
+</style>
