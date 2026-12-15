@@ -9,10 +9,11 @@ from queue import Queue, Empty
 import threading
 import time
 from uuid import uuid4
-from ..execution.controls import ConflictError
+from ..execution.controls import ConflictError, TERMINAL_RUN_STATES
 from ..devices.drivers import DeviceRouter, default_registry
 from ..execution.engine import Engine
-from ..persistence.storage import Store, digest, read_alarm_records
+from ..persistence.storage import Store, digest
+from ..persistence.repository import Repository, utc
 from ..workflows.validation import (
     plate_capacity,
     require_available_route,
@@ -21,7 +22,6 @@ from ..workflows.validation import (
 )
 from ..workflows.recipes import (
     compile_recipe,
-    default_recipe,
     operation_catalog,
     preview_recipe,
     validate_custom_action,
@@ -35,7 +35,6 @@ from .device_configuration import (
     device_resources,
     device_slots,
     profile_options,
-    write_configuration,
 )
 
 SCENARIOS = {
@@ -50,12 +49,16 @@ class BatchNotFoundError(ValueError):
 
 
 class PanelService:
-    def __init__(self, directory, auto_interval=0.3, *, workcell_path=None):
+    def __init__(self, directory, auto_interval=0.3, *, workcell_path=None, simulations_path=None):
         if auto_interval is not None and (
             type(auto_interval) not in (int, float) or not 0.05 <= auto_interval <= 60
         ):
             raise ValueError("auto_interval must be between 0.05 and 60 seconds")
         self.directory = Path(directory).resolve()
+        self.simulations_path = (
+            Path(simulations_path).resolve() if simulations_path is not None
+            else EXAMPLES_DIR / "simulations"
+        )
         self.workcell_path = (
             Path(workcell_path).resolve()
             if workcell_path is not None
@@ -76,7 +79,7 @@ class PanelService:
         )
         self.thread.start()
         try:
-            self.ready.result(timeout=20)
+            self.ready.result()
         except BaseException:
             self._closed = True
             raise
@@ -95,26 +98,33 @@ class PanelService:
         self.panel = None
         self.current = None
         try:
-            self.flow = json.loads(
-                (EXAMPLES_DIR / "workflow.json").read_text(encoding="utf-8")
-            )
             self.example_cell = json.loads(
                 (EXAMPLES_DIR / "workcell.json").read_text(encoding="utf-8")
             )
             self.registry = default_registry()
-            self.panel = Store(self.directory / "panel.sqlite")
+            self.device_controls = {}
+            self.panel = Repository(self.directory / "panel")
+            if not self.panel.meta("initialized"):
+                with self.panel.transaction():
+                    self.panel.set_meta("default_workflow", json.loads(
+                        (EXAMPLES_DIR / "workflow.json").read_text(encoding="utf-8")))
+                    configuration = self._seed_configuration()
+                    self._apply_configuration(configuration)
+                    self.panel.save_configuration(configuration)
+                    examples, errors = self._seed_simulations()
+                    for record in examples:
+                        self.panel.put_recipe(record, simulation=True)
+                    self.panel.set_meta("seed_errors", errors)
+                    self.panel.set_meta("initialized", True)
+            self.flow = self.panel.meta("default_workflow")
             self.device_controls = self.panel.meta("device_controls", {})
-            self._apply_configuration(self._read_configuration())
+            self._apply_configuration(self.panel.configuration())
             self.current = self.panel.meta("current")
             if self.current:
                 self._open(self.current)
-                self.engine.recover()
-                state = self.engine.snapshot()
-                if (
-                    state["state"] not in ("succeeded", "cancelled")
-                    and state["control_intent"] != "cancel"
-                ):
-                    self.engine.pause(actor="system:service-restart")
+                if self.engine.run_state() not in TERMINAL_RUN_STATES:
+                    self.engine.terminate(actor="system:service-restart")
+                self._save_summary()
             self.ready.set_result(True)
             deadline = time.monotonic() + (self.auto_interval or 3600)
             while True:
@@ -138,7 +148,15 @@ class PanelService:
                     if self.engine and not self._error:
                         try:
                             state = self.engine.run_state()
-                            if state in ("running", "pausing", "cancelling"):
+                            # Known in-flight commands still need monitoring while
+                            # other commands are waiting for end-of-run evidence.
+                            if state in ("running", "pausing", "cancelling") or (
+                                state == "blocked"
+                                and self.engine.store.meta("control_intent") == "cancel"
+                                and self.engine.store.db.execute(
+                                    "SELECT 1 FROM steps WHERE scope_id=@scope_id AND state IN ('dispatching','running','reconciling')"
+                                ).fetchone()
+                            ):
                                 self._tick()
                                 self._save_summary()
                         except Exception as exc:
@@ -158,16 +176,9 @@ class PanelService:
 
     def _open(self, record):
         path = self.directory / "batches" / record["session_id"]
-        with_config = Store(path / "runtime.sqlite")
+        with_config = Store(path / "runtime")
         try:
             batch_cell = with_config.meta("workcell", self.cell)
-            run = with_config.db.execute("SELECT state FROM runs").fetchone()
-            if (
-                run
-                and run["state"] not in ("succeeded", "cancelled")
-                and batch_cell != self.cell
-            ):
-                raise ValueError("当前批次尚未结束，请恢复该批次原有的工作站配置")
         finally:
             with_config.close()
         router = DeviceRouter(
@@ -177,7 +188,7 @@ class PanelService:
             faults=record.get("faults", SCENARIOS[record["scenario"]]),
         )
         try:
-            engine = Engine(batch_cell, path / "runtime.sqlite", router)
+            engine = Engine(batch_cell, path / "runtime", router)
         except BaseException:
             router.close()
             raise
@@ -196,7 +207,7 @@ class PanelService:
             "total": len(state["steps"]),
         }
         with self.panel.transaction():
-            self.panel.set_meta("summary:" + self.current["session_id"], summary)
+            self.panel.update_summary(summary)
 
     def _state(self):
         device_states = self._device_states()
@@ -213,7 +224,7 @@ class PanelService:
             "workcell_revision": self.workcell_revision,
         }
 
-    def _read_configuration(self):
+    def _seed_configuration(self):
         path = (
             self.workcell_path if self.workcell_path.exists() else self.workcell_source
         )
@@ -253,22 +264,47 @@ class PanelService:
             if (control := self.device_controls.get(device["id"])) is not None
             and control.get("instance_id") == device.get("instance_id")
         }
-        builtin = default_recipe(self.cell, self.flow)
+
+    def _seed_simulations(self):
         # Template visibility depends on the topology, while preview checks live availability.
         topology = {
             **self.cell,
             "devices": [{**device, "state": "idle"} for device in self.cell["devices"]],
         }
+        records = []
+        errors = []
+        sources = {}
         try:
-            compile_recipe(topology, builtin)
-        except ValueError:
-            self.builtin_recipe = None
-        else:
-            self.builtin_recipe = builtin
+            files = sorted(path for path in self.simulations_path.iterdir() if path.suffix.lower() == ".json")
+        except OSError as exc:
+            return [], [f"无法读取模拟示例目录 {self.simulations_path.name}：{exc.strerror}"]
+        for path in files:
+            try:
+                recipe = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(recipe, dict) or not isinstance(recipe.get("id"), str) or not recipe["id"]:
+                    raise ValueError("请填写流程标识 id")
+                # Exported user templates must not alias their editable database versions.
+                if not recipe["id"].startswith("builtin_"):
+                    recipe["id"] = "builtin_" + recipe["id"]
+                for op in recipe.get("operations") or []:
+                    if isinstance(op, dict) and op.get("capability") == "plate.transport" and not op.get("device_id"):
+                        op["device_id"] = topology["transport"]["robot_id"]
+                compile_recipe(topology, recipe)
+                key = (recipe["id"], recipe["version"])
+                if key in sources:
+                    raise ValueError(f"流程标识和版本与 {sources[key]} 重复")
+                sources[key] = path.name
+                records.append({"recipe": recipe, "builtin": True, "file": path.name})
+            except json.JSONDecodeError as exc:
+                errors.append(f"{path.name}：JSON 格式错误，第 {exc.lineno} 行，第 {exc.colno} 列")
+            except (OSError, ValueError, TypeError, RecursionError) as exc:
+                errors.append(f"{path.name}：{exc}")
+        return records, errors
 
     def _starter_recipe(self):
-        if self.builtin_recipe:
-            return self.builtin_recipe
+        examples = self.panel.recipes(simulation=True)
+        if examples:
+            return examples[0]["recipe"]
         locations = {slot["id"] for slot in self.cell["locations"]}
         return {
             "id": "recipe_" + uuid4().hex[:12],
@@ -322,14 +358,14 @@ class PanelService:
             raise ValueError("请填写操作人")
         if (
             expected_revision != self.workcell_revision
-            or digest(self._read_configuration()) != self.workcell_revision
+            or digest(self.panel.configuration()) != self.workcell_revision
         ):
             raise ConflictError(
-                "工作站配置已更新，请刷新后重试。若从外部修改文件，请重启后台。"
+                "工作站配置已更新，请刷新后重试。"
             )
         current = self.engine.snapshot() if self.engine else None
         if current and (
-            current["state"] not in ("succeeded", "cancelled") or current["locks"]
+            current["state"] not in TERMINAL_RUN_STATES or current["locks"]
         ):
             raise ConflictError("请先结束当前批次并确认资源释放，再修改设备配置")
         updated = change_device(
@@ -340,7 +376,8 @@ class PanelService:
         self._guard_device_references(
             updated, device_id if action == "delete" else None, current
         )
-        write_configuration(self.workcell_path, updated)
+        with self.panel.transaction():
+            self.panel.save_configuration(updated)
         self._apply_configuration(updated)
         return self._state()
 
@@ -356,7 +393,7 @@ class PanelService:
         )
         if not removed and deleted_id is None:
             return
-        for record in self.panel.meta("recipes", []):
+        for record in self.panel.recipes() + self.panel.recipes(simulation=True):
             if record.get("deleted_at"):
                 continue
             recipe = record["recipe"]
@@ -466,17 +503,15 @@ class PanelService:
         self._device_states()
         self.engine.tick(self.engine.now + 1)
 
-    def _recipes(self):
+    def _recipe_catalog(self):
+        examples = self.panel.recipes(simulation=True)
+        errors = self.panel.meta("seed_errors", [])
         saved = [
             record
-            for record in self.panel.meta("recipes", [])
+            for record in self.panel.recipes()
             if not record.get("deleted_at")
         ]
-        return (
-            [{"recipe": self.builtin_recipe, "builtin": True}, *saved]
-            if self.builtin_recipe
-            else saved
-        )
+        return {"records": [*examples, *saved], "errors": errors}
 
     def _guard_recipe(self, recipe_id, actor, expected):
         if not isinstance(actor, str) or not actor.strip() or len(actor) > 100:
@@ -487,7 +522,7 @@ class PanelService:
             raise ValueError("流程标识必填")
         if recipe_id.startswith("builtin_"):
             raise ValueError("内置流程请另存为新模板")
-        records = self.panel.meta("recipes", [])
+        records = self.panel.recipes()
         revisions = [
             record for record in records if record["recipe"]["id"] == recipe_id
         ]
@@ -505,7 +540,7 @@ class PanelService:
         )
         return records, latest, next_version
 
-    def _append_recipe(self, records, recipe, actor):
+    def _append_recipe(self, recipe, actor, operation):
         record = {
             "recipe": recipe,
             "builtin": False,
@@ -513,7 +548,8 @@ class PanelService:
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
         with self.panel.transaction():
-            self.panel.set_meta("recipes", [*records, record])
+            self.panel.put_recipe(record)
+            self.panel.audit(actor, operation, record)
         return record
 
     def _save_recipe(self, payload):
@@ -521,25 +557,25 @@ class PanelService:
         if not isinstance(recipe, dict):
             raise ValueError("流程配置必填")
         actor = payload.get("actor")
-        records, _, version = self._guard_recipe(
+        _, _, version = self._guard_recipe(
             recipe.get("id"), actor, payload.get("expected_version")
         )
         recipe["version"] = version
         preview_recipe(self.cell, recipe)
-        return self._append_recipe(records, recipe, actor)
+        return self._append_recipe(recipe, actor, "copy" if payload.get("operation") == "copy" else "save")
 
     def _rename_recipe(self, payload):
         actor = payload.get("actor")
         name = payload.get("name")
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
             raise ValueError("请填写流程名称（最多 100 字）")
-        records, latest, version = self._guard_recipe(
+        _, latest, version = self._guard_recipe(
             payload.get("recipe_id"), actor, payload.get("expected_version")
         )
         if not latest:
             raise ConflictError("未找到已保存模板")
         recipe = {**latest["recipe"], "name": name.strip(), "version": version}
-        return self._append_recipe(records, recipe, actor)
+        return self._append_recipe(recipe, actor, "rename")
 
     def _delete_recipe(self, payload):
         recipe_id, actor = payload.get("recipe_id"), payload.get("actor")
@@ -566,11 +602,12 @@ class PanelService:
             else {version}
         )
         stamp = datetime.now(timezone.utc).isoformat()
-        for record in active:
-            if record["recipe"]["version"] in deleted:
-                record.update(deleted_at=stamp, deleted_by=actor)
         with self.panel.transaction():
-            self.panel.set_meta("recipes", records)
+            for record in active:
+                if record["recipe"]["version"] in deleted:
+                    record.update(deleted_at=stamp, deleted_by=actor)
+                    self.panel.put_recipe(record)
+            self.panel.audit(actor, "delete", payload)
         return {"recipe_id": recipe_id, "deleted_versions": sorted(deleted)}
 
     @staticmethod
@@ -606,8 +643,7 @@ class PanelService:
             else {"workflow": payload.get("workflow", self.flow)}
         )
         request_hash = digest({"scenario": scenario, **request_body})
-        catalog = self.panel.meta("catalog", [])
-        prior = next((r for r in catalog if r["key"] == key), None)
+        prior = self.panel.batch_by_key(key)
         if prior:
             current = self.current and prior["session_id"] == self.current["session_id"]
             # Older batches stored the hash of the compiled recipe.
@@ -626,7 +662,7 @@ class PanelService:
             raise ConflictError("This key belongs to a previous batch; inspect history")
         if self.engine:
             old = self.engine.snapshot()
-            if old["state"] not in ("succeeded", "cancelled") or old["locks"]:
+            if old["state"] not in TERMINAL_RUN_STATES or old["locks"]:
                 raise ConflictError(
                     "Finish or reconcile the current batch before starting another"
                 )
@@ -643,7 +679,7 @@ class PanelService:
         router = DeviceRouter(self.cell, path / "devices", self.registry, faults=faults)
         engine = None
         try:
-            engine = Engine(self.cell, path / "runtime.sqlite", router)
+            engine = Engine(self.cell, path / "runtime", router)
             run_id = engine.submit(workflow, key)
             with engine.store.transaction():
                 engine.store.event(
@@ -664,7 +700,7 @@ class PanelService:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
             with self.panel.transaction():
-                self.panel.set_meta("catalog", catalog + [record])
+                self.panel.add_batch(record)
                 self.panel.set_meta("current", record)
         except BaseException:
             if engine:
@@ -682,17 +718,55 @@ class PanelService:
         self._save_summary()
         return self._state()
 
-    def _alarm_history(self):
-        current_session = self.current["session_id"] if self.current else None
-        alarms = []
-        for record in self.panel.meta("catalog", []):
-            session_id = record["session_id"]
-            if session_id == current_session:
-                continue
-            path = self.directory / "batches" / session_id / "runtime.sqlite"
-            if path.is_file():
-                alarms.extend(read_alarm_records(path))
-        return sorted(alarms, key=lambda alarm: alarm["occurred_at"] or "", reverse=True)
+    def _simulation(self, action, payload):
+        actor, expected = payload.get("actor"), payload.get("expected_version")
+        if not isinstance(actor, str) or not 1 <= len(actor.strip()) <= 100 or type(expected) is not int:
+            raise ValueError("请提供操作人和流程版本")
+        recipe_id = payload.get("recipe_id")
+        if action == "create_simulation":
+            if expected != 0:
+                raise ValueError("新建模拟流程的版本应为 0")
+            recipe_id = "builtin_" + uuid4().hex[:12]
+        else:
+            versions = [r["recipe"]["version"] for r in self.panel.recipes(True)
+                        if r["recipe"]["id"] == recipe_id]
+            if expected not in versions:
+                raise ConflictError("模拟流程已更新或删除，请重新加载")
+        if action != "delete_simulation":
+            recipe = payload.get("recipe")
+            if not isinstance(recipe, dict):
+                raise ValueError("请提供模拟流程")
+            version = 1 if action == "create_simulation" else max(versions) + 1
+            recipe = {**recipe, "id": recipe_id, "version": version}
+            compile_recipe(self.cell, recipe)
+            record = dict(recipe=recipe, builtin=True, actor=actor, saved_at=utc())
+        with self.panel.transaction():
+            if action != "create_simulation":
+                self.panel.remove_simulation(recipe_id, expected)
+            if action != "delete_simulation":
+                self.panel.put_recipe(record, True)
+            self.panel.audit(actor, action, dict(payload, recipe_id=recipe_id))
+        return {"recipe_id": recipe_id} if action == "delete_simulation" else record
+
+    def _draft(self, payload):
+        actor, op, data = payload.get("actor"), payload.get("operation"), payload.get("data")
+        if not isinstance(actor, str) or not 1 <= len(actor.strip()) <= 100:
+            raise ValueError("请填写操作人")
+        if op not in ("edit", "new", "load", "import", "export", "clear", "save", "copy"):
+            raise ValueError("草稿操作无效")
+        draft = data.get("draft") if isinstance(data, dict) else None
+        if (not isinstance(draft, dict) or not isinstance(draft.get("id"), str)
+                or not isinstance(draft.get("name"), str)
+                or not isinstance(draft.get("operations"), list) or not isinstance(draft.get("plates"), list)
+                or any(not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                       for item in draft["operations"] + draft["plates"])
+                or type(data.get("baseVersion")) is not int or type(data.get("dirty")) is not bool):
+            raise ValueError("草稿格式无效")
+        with self.panel.transaction():
+            self.panel.set_meta("draft", data)
+            if op != "edit":
+                self.panel.audit(actor, op, data)
+        return {"saved": True}
 
     def _dispatch(self, action, payload):
         if action == "register_listener":
@@ -707,11 +781,28 @@ class PanelService:
                 "mode": "simulation",
                 "operation_catalog": operation_catalog(self.cell),
                 "default_recipe": self._starter_recipe(),
+                "draft": self.panel.meta("draft"),
+                "custom_actions": self.panel.meta("custom_actions", []),
                 "device_profiles": profile_options(self.example_cell),
                 "workcell_revision": self.workcell_revision,
             }
+        if action == "simulations":
+            return self.panel.recipes(True, payload.get("q", ""))
+        if action in ("create_simulation", "update_simulation", "delete_simulation"):
+            return self._simulation(action, payload)
+        if action == "draft":
+            return self.panel.meta("draft")
+        if action == "save_draft":
+            return self._draft(payload)
+        if action == "devices":
+            q = payload.get("q", "").casefold()
+            return [d for d in self._state()["devices"]
+                    if q in json.dumps(d, ensure_ascii=False).casefold()
+                    and (not payload.get("state") or d["status"] == payload["state"])]
         if action == "recipes":
-            return self._recipes()
+            return self._recipe_catalog()["records"]
+        if action == "recipe_catalog":
+            return self._recipe_catalog()
         if action == "save_recipe":
             return self._save_recipe(payload)
         if action == "rename_recipe":
@@ -720,6 +811,15 @@ class PanelService:
             return self._delete_recipe(payload)
         if action == "preview_recipe":
             return preview_recipe(self._available_cell(), payload.get("recipe"))
+        if action == "save_custom_action":
+            step = payload.get("step")
+            validate_custom_action(self.cell, step)
+            with self.panel.transaction():
+                actions = self.panel.meta("custom_actions", [])
+                if any(a["id"] == step["id"] for a in actions):
+                    raise ConflictError("动作编号已存在")
+                self.panel.set_meta("custom_actions", [*actions, step])
+            return {"step": step}
         if action == "validate_custom_action":
             custom_action = payload.get("step")
             validate_custom_action(self.cell, custom_action)
@@ -734,14 +834,8 @@ class PanelService:
             return self._change_device(action.removesuffix("_device"), **payload)
         if action == "state":
             return self._state()
-        if action == "alarm_history":
-            return self._alarm_history()
-        if action == "history":
-            self._save_summary()
-            return [
-                self.panel.meta("summary:" + r["session_id"], r)
-                for r in reversed(self.panel.meta("catalog", []))
-            ]
+        if action in ("history", "events", "live_alarms", "alarm_history"):
+            return self.panel.query(action, self.current and self.current["session_id"], **payload)
         if action == "drivers":
             return (
                 self.router.describe()
@@ -759,8 +853,10 @@ class PanelService:
             raise ConflictError("Create a batch first")
         if action == "tick":
             self._tick()
-        elif action in ("pause", "resume", "cancel", "acknowledge_alarm", "resolve"):
+        elif action in ("pause", "resume", "cancel", "terminate", "acknowledge_alarm", "resolve", "handle_fault"):
             getattr(self.engine, action)(**payload)
+            if action in ("cancel", "terminate", "handle_fault") or payload.get("decision") in ("retry", "abandon", "end"):
+                self._error = None
         elif action == "recover":
             with self.engine.store.transaction():
                 self.engine._guard(

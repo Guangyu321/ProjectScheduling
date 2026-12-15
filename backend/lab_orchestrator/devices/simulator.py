@@ -2,7 +2,7 @@
 
 from pathlib import Path
 import json
-import sqlite3
+from ..persistence.database import Database
 from ..persistence.storage import digest, encode
 
 
@@ -10,31 +10,22 @@ class Simulator:
     def __init__(self, path, faults=None):
         self._devices = {}
         self.path = Path(path).resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.faults = dict(faults or {})
         if any(f not in ("lost_ack", "unknown") for f in self.faults.values()):
             raise ValueError("Unsupported simulated fault")
-        self.db = sqlite3.connect(self.path)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA synchronous=FULL")
-        self.db.execute(
-            """CREATE TABLE IF NOT EXISTS actions (
-          id TEXT PRIMARY KEY,payload_hash TEXT NOT NULL,step_id TEXT NOT NULL,
-          started REAL NOT NULL,ended REAL NOT NULL,fault TEXT NOT NULL,result TEXT NOT NULL)"""
-        )
-        self.db.commit()
+        self.db = Database(self.path, ("actions", "driver_commands"))
 
     def submit(self, command_id, step, now):
         """Durably record a single action before acknowledging it."""
         prior = self.db.execute(
-            "SELECT payload_hash FROM actions WHERE id=?", (command_id,)
+            "SELECT payload_hash FROM actions WHERE scope_id=@scope_id AND id=%s", (command_id,)
         ).fetchone()
         if prior:
             if prior[0] != digest(step):
                 raise ValueError("Command id payload conflict")
             return self.query(command_id, now)
         prior_attempt = self.db.execute(
-            "SELECT 1 FROM actions WHERE step_id=?", (step["id"],)
+            "SELECT 1 FROM actions WHERE scope_id=@scope_id AND step_id=%s", (step["id"],)
         ).fetchone()
         fault = "" if prior_attempt else self.faults.get(step["id"], "")
         # The compatibility entrypoint shares the device-local simulation model.
@@ -62,7 +53,7 @@ class Simulator:
         result = evidence["result"]
         with self.db:
             self.db.execute(
-                "INSERT INTO actions VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO actions VALUES(@scope_id,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     command_id,
                     digest(step),
@@ -79,7 +70,7 @@ class Simulator:
 
     def query(self, command_id, now):
         row = self.db.execute(
-            "SELECT * FROM actions WHERE id=?", (command_id,)
+            "SELECT * FROM actions WHERE scope_id=@scope_id AND id=%s", (command_id,)
         ).fetchone()
         if row is None or row["fault"] == "unknown":
             return {"state": "unknown"}
@@ -106,7 +97,7 @@ class Simulator:
         return {"online": self.db is not None, "mode": "simulation"}
 
     def execution_count(self):
-        return self.db.execute("SELECT COUNT(*) FROM actions").fetchone()[0]
+        return self.db.execute("SELECT COUNT(*) FROM actions WHERE scope_id=@scope_id").fetchone()[0]
 
     def close(self):
         for device in getattr(self, "_devices", {}).values():

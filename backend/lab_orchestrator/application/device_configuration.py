@@ -1,9 +1,6 @@
 """Build and persist device instances in the editable station topology."""
 
-import json
-import os
 import re
-from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from ..workflows.validation import normalize_custom_actions, require
@@ -54,28 +51,6 @@ def device_resources(cell, device_id):
         for resource in cell["resources"]
         if resource["id"].startswith(device_id + ".")
     ]
-
-
-def write_configuration(path, configuration):
-    # Replace a fully written file in the same directory, including on Windows.
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False
-    ) as stream:
-        temporary = stream.name
-        try:
-            json.dump(
-                configuration, stream, ensure_ascii=False, indent=2, allow_nan=False
-            )
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-            stream.close()
-            os.replace(temporary, path)
-        finally:
-            stream.close()
-            if os.path.exists(temporary):
-                os.unlink(temporary)
 
 
 def _slot_changes(cell, device, records, old_slots):

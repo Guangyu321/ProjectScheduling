@@ -15,7 +15,7 @@ from ...persistence.storage import digest, encode
 class DriverAdapter(Simulator):
     """Keep the legacy actions ledger; record dispatch intent before do_task.
 
-    Only the owning thread accesses SQLite. Callbacks from any thread enqueue
+    Only the owning thread accesses MySQL. Callbacks from any thread enqueue
     evidence; submit/query drain it. An intent without durable evidence after
     restart is unknown, never a reason to repeat a device action.
     """
@@ -34,11 +34,6 @@ class DriverAdapter(Simulator):
             if self.device.simulation_only is not True:
                 raise ValueError("This adapter supports simulation only")
             super().__init__(path, faults=self.config.get("faults"))
-            self.db.execute("""CREATE TABLE IF NOT EXISTS driver_commands (
-                id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL,
-                step_id TEXT NOT NULL, started REAL NOT NULL,
-                body TEXT NOT NULL, fault TEXT NOT NULL, outcome TEXT NOT NULL)""")
-            self.db.commit()
             if self.device.init_driver(self.device.device_name) is not True:
                 raise RuntimeError("Device initialization failed")
             self._refresh_status()
@@ -110,12 +105,12 @@ class DriverAdapter(Simulator):
             except Empty:
                 break
             command = self.db.execute(
-                "SELECT * FROM driver_commands WHERE id=?", (command_id,)
+                "SELECT * FROM driver_commands WHERE scope_id=@scope_id AND id=%s", (command_id,)
             ).fetchone()
             if (
                 command is None
                 or self.db.execute(
-                    "SELECT 1 FROM actions WHERE id=?", (command_id,)
+                    "SELECT 1 FROM actions WHERE scope_id=@scope_id AND id=%s", (command_id,)
                 ).fetchone()
             ):
                 continue
@@ -139,7 +134,7 @@ class DriverAdapter(Simulator):
             with self.db:
                 if serialized is not None:
                     self.db.execute(
-                        "INSERT INTO actions VALUES(?,?,?,?,?,?,?)",
+                        "INSERT INTO actions VALUES(@scope_id,%s,%s,%s,%s,%s,%s,%s)",
                         (
                             command_id,
                             command["payload_hash"],
@@ -151,12 +146,12 @@ class DriverAdapter(Simulator):
                         ),
                     )
                     self.db.execute(
-                        "UPDATE driver_commands SET outcome='succeeded' WHERE id=?",
+                        "UPDATE driver_commands SET outcome='succeeded' WHERE scope_id=@scope_id AND id=%s",
                         (command_id,),
                     )
                 else:
                     self.db.execute(
-                        "UPDATE driver_commands SET outcome='unknown' WHERE id=?",
+                        "UPDATE driver_commands SET outcome='unknown' WHERE scope_id=@scope_id AND id=%s",
                         (command_id,),
                     )
             self._pending.discard(command_id)
@@ -164,19 +159,19 @@ class DriverAdapter(Simulator):
     def _refresh_status(self):
         unknown = (
             self.db.execute(
-                "SELECT 1 FROM actions WHERE fault='unknown' LIMIT 1"
+                "SELECT 1 FROM actions WHERE scope_id=@scope_id AND fault='unknown' LIMIT 1"
             ).fetchone()
             is not None
         )
         busy = (
             self.db.execute(
-                "SELECT 1 FROM actions WHERE fault!='unknown' AND ended>? LIMIT 1",
+                "SELECT 1 FROM actions WHERE scope_id=@scope_id AND fault!='unknown' AND ended>%s LIMIT 1",
                 (self._now,),
             ).fetchone()
             is not None
         )
         unfinished = self.db.execute("""SELECT c.id,c.outcome FROM driver_commands c
-            LEFT JOIN actions a ON a.id=c.id WHERE a.id IS NULL""").fetchall()
+            LEFT JOIN actions a ON a.scope_id=c.scope_id AND a.id=c.id WHERE c.scope_id=@scope_id AND a.id IS NULL""").fetchall()
         for row in unfinished:
             if row["outcome"] == "unknown" or row["id"] not in self._pending:
                 unknown = True
@@ -197,8 +192,8 @@ class DriverAdapter(Simulator):
         payload_hash = digest(step)
         self._drain()
         prior = self.db.execute(
-            """SELECT payload_hash FROM actions WHERE id=?
-            UNION ALL SELECT payload_hash FROM driver_commands WHERE id=?""",
+            """SELECT payload_hash FROM actions WHERE scope_id=@scope_id AND id=%s
+            UNION ALL SELECT payload_hash FROM driver_commands WHERE scope_id=@scope_id AND id=%s""",
             (command_id, command_id),
         ).fetchall()
         if prior:
@@ -213,14 +208,14 @@ class DriverAdapter(Simulator):
         }
         self.device.validate_task(params)
         previous = self.db.execute(
-            """SELECT 1 FROM actions WHERE step_id=?
-            UNION ALL SELECT 1 FROM driver_commands WHERE step_id=? LIMIT 1""",
+            """SELECT 1 FROM actions WHERE scope_id=@scope_id AND step_id=%s
+            UNION ALL SELECT 1 FROM driver_commands WHERE scope_id=@scope_id AND step_id=%s LIMIT 1""",
             (step["id"], step["id"]),
         ).fetchone()
         fault = "" if previous else self.faults.get(step["id"], "")
         with self.db:
             self.db.execute(
-                "INSERT INTO driver_commands VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO driver_commands VALUES(@scope_id,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     command_id,
                     payload_hash,
@@ -238,7 +233,7 @@ class DriverAdapter(Simulator):
             self._pending.discard(command_id)
             with self.db:
                 self.db.execute(
-                    "UPDATE driver_commands SET outcome='unknown' WHERE id=?",
+                    "UPDATE driver_commands SET outcome='unknown' WHERE scope_id=@scope_id AND id=%s",
                     (command_id,),
                 )
             self._drain()
@@ -254,12 +249,12 @@ class DriverAdapter(Simulator):
         self._check_open(now)
         self._drain()
         if self.db.execute(
-            "SELECT 1 FROM actions WHERE id=?", (command_id,)
+            "SELECT 1 FROM actions WHERE scope_id=@scope_id AND id=%s", (command_id,)
         ).fetchone():
             result = super().query(command_id, now)
         else:
             row = self.db.execute(
-                "SELECT outcome,fault FROM driver_commands WHERE id=?", (command_id,)
+                "SELECT outcome,fault FROM driver_commands WHERE scope_id=@scope_id AND id=%s", (command_id,)
             ).fetchone()
             running = (
                 row is not None
@@ -294,7 +289,7 @@ class DriverAdapter(Simulator):
         if self._closed_event.is_set():
             raise RuntimeError("Driver adapter is closed")
         return self.db.execute(
-            "SELECT COUNT(*) FROM (SELECT id FROM actions UNION SELECT id FROM driver_commands)"
+            "SELECT COUNT(*) FROM (SELECT id FROM actions WHERE scope_id=@scope_id UNION SELECT id FROM driver_commands WHERE scope_id=@scope_id) AS all_commands"
         ).fetchone()[0]
 
     def close(self):

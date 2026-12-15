@@ -4,6 +4,9 @@ from ..workflows.recipes import FINAL_LOCATION, NEXT_DEVICE, TRANSPORT_CAPABILIT
 from ..workflows.validation import plate_capacity, resources_for, step_devices
 
 
+SATISFIED_STEP_STATES = ("succeeded", "continued", "skipped")
+
+
 class Scheduler:
     def __init__(self, workcell):
         self.workcell = workcell
@@ -31,7 +34,7 @@ class Scheduler:
             waiting = [
                 dependency
                 for dependency in step["depends_on"]
-                if states[dependency] != "succeeded"
+                if states[dependency] not in SATISFIED_STEP_STATES
             ]
             yield step, waiting
 

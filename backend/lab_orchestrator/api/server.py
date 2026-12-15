@@ -7,10 +7,11 @@ import json
 import errno
 import os
 import socket
-import sqlite3
+from pymysql import MySQLError
+from ..persistence.database import Database, config, definitions, initialize
 import secrets
 from pathlib import Path
-from urllib.parse import urlsplit, unquote
+from urllib.parse import urlsplit, unquote, parse_qsl
 from ..persistence.storage import DatabaseInUseError
 from ..execution.controls import ConflictError
 from ..application.device_configuration import DeviceNotFoundError
@@ -152,14 +153,23 @@ def create_server(service, port=8765, frontend_origins=None):
                     )
                 if path == "/api/v1/state":
                     return self.send(200, service.call("state"))
-                if path == "/api/v1/history":
-                    return self.send(200, service.call("history"))
-                if path == "/api/v1/alarms/history":
-                    return self.send(200, service.call("alarm_history"))
+                queries = {
+                    "/api/v1/history": "history", "/api/v1/events": "events",
+                    "/api/v1/alarms/history": "alarm_history", "/api/v1/alarms/live": "live_alarms",
+                    "/api/v1/devices": "devices", "/api/v1/simulations": "simulations",
+                    "/api/v1/recipes/draft": "draft",
+                }
+                if path in queries:
+                    params = dict(parse_qsl(urlsplit(self.path).query, max_num_fields=12))
+                    if set(params) - {"q", "state", "kind", "run_id", "start", "end", "limit", "offset"}:
+                        raise ValueError("查询参数无效")
+                    return self.send(200, service.call(queries[path], **params))
                 if path == "/api/v1/drivers":
                     return self.send(200, service.call("drivers"))
                 if path == "/api/v1/recipes":
                     return self.send(200, service.call("recipes"))
+                if path == "/api/v1/recipes/catalog":
+                    return self.send(200, service.call("recipe_catalog"))
                 parts = [unquote(part) for part in path.split("/") if part]
                 if len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "debug":
                     return self.send(200, service.call("debug_device", device_id=parts[3]))
@@ -168,6 +178,8 @@ def create_server(service, port=8765, frontend_origins=None):
                 self.send(404, {"error": "Not found"})
             except DeviceNotFoundError as exc:
                 self.send(404, {"error": str(exc)})
+            except ValueError as exc:
+                self.send(422, {"error": str(exc)})
             except Exception as exc:
                 self.send(500, {"error": str(exc)})
 
@@ -202,6 +214,22 @@ def create_server(service, port=8765, frontend_origins=None):
                     if set(payload) != {"capability", "parameter_value", "input_data", "expected_revision"}:
                         raise ValueError("设备调试请求字段无效")
                     return self.send(200, service.call("debug_device", device_id=parts[3], submission=payload))
+                if parts == ["api", "v1", "recipes", "draft"]:
+                    if set(payload) != {"actor", "operation", "data"}:
+                        raise ValueError("草稿请求字段无效")
+                    return self.send(200, service.call("save_draft", **payload))
+                if parts[:3] == ["api", "v1", "simulations"]:
+                    action = "create" if len(parts) == 3 else parts[-1]
+                    if len(parts) > 4 or action not in ("create", "update", "delete"):
+                        raise ValueError("模拟流程操作无效")
+                    fields = {"actor", "expected_version"}
+                    if action != "create":
+                        fields.add("recipe_id")
+                    if action != "delete":
+                        fields.add("recipe")
+                    if set(payload) != fields:
+                        raise ValueError("模拟流程请求字段无效")
+                    return self.send(200, service.call(action + "_simulation", **payload))
                 if parts == ["api", "v1", "runs"]:
                     if set(payload) - {
                         "actor",
@@ -248,12 +276,13 @@ def create_server(service, port=8765, frontend_origins=None):
                     if set(payload) != {"recipe"}:
                         raise ValueError("Preview requires only recipe")
                     return self.send(200, service.call("preview_recipe", **payload))
-                if parts == ["api", "v1", "recipes", "validate-action"]:
+                if parts[:3] == ["api", "v1", "recipes"] and len(parts) == 4 and parts[3] in ("validate-action", "save-action"):
                     if set(payload) != {"step"}:
                         raise ValueError("请提交一个自定义动作")
-                    return self.send(200, service.call("validate_custom_action", **payload))
+                    action = "save_custom_action" if parts[3] == "save-action" else "validate_custom_action"
+                    return self.send(200, service.call(action, **payload))
                 if parts == ["api", "v1", "recipes"]:
-                    if set(payload) != {"recipe", "actor", "expected_version"}:
+                    if set(payload) - {"operation"} != {"recipe", "actor", "expected_version"}:
                         raise ValueError(
                             "Save requires recipe, actor and expected_version"
                         )
@@ -272,6 +301,10 @@ def create_server(service, port=8765, frontend_origins=None):
                             "Missing or unsupported template management fields"
                         )
                     return self.send(200, service.call(f"{action}_recipe", **payload))
+                if parts[:3] == ["api", "v1", "runs"] and len(parts) == 5 and parts[4] == "terminate":
+                    if set(payload) != {"actor"}:
+                        raise ValueError("Termination requires only the operator name")
+                    return self.send(200, service.call("terminate", run_id=parts[3], **payload))
                 if type(payload.get("expected_version")) is not int:
                     raise ValueError("expected_version is required")
                 if (
@@ -303,18 +336,17 @@ def create_server(service, port=8765, frontend_origins=None):
                 if (
                     parts[:3] == ["api", "v1", "recoveries"]
                     and len(parts) == 5
-                    and parts[4] == "resolve"
+                    and parts[4] in ("resolve", "handle")
                 ):
-                    if set(payload) - {
-                        "actor",
-                        "expected_version",
-                        "decision",
-                        "reason",
-                        "evidence",
-                    }:
+                    fields = {"actor", "expected_version", "decision", "reason"}
+                    action = "handle_fault"
+                    if parts[4] == "resolve":
+                        fields.add("evidence")
+                        action = "resolve"
+                    if set(payload) - fields:
                         raise ValueError("Unsupported recovery fields")
                     return self.send(
-                        200, service.call("resolve", command_id=parts[3], **payload)
+                        200, service.call(action, command_id=parts[3], **payload)
                     )
                 self.send(404, {"error": "Not found"})
             except (BatchNotFoundError, DeviceNotFoundError) as exc:
@@ -336,12 +368,8 @@ def matches_running_backend(database, options):
     if not 0 < port <= 65535:
         return False
     try:
-        with closing(
-            sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
-        ) as db:
-            row = db.execute(
-                "SELECT value FROM meta WHERE key='http_listener'"
-            ).fetchone()
+        with closing(Database(database)) as db:
+            row = db.execute("SELECT value FROM meta WHERE scope_id=@scope_id AND name='http_listener'").fetchone()
         listener = json.loads(row[0]) if row else {}
         if not isinstance(listener, dict) or any(
             listener.get(key) != value for key, value in options.items()
@@ -359,7 +387,7 @@ def matches_running_backend(database, options):
         return (
             isinstance(bootstrap, dict) and bootstrap.get("server_instance") == instance
         )
-    except (OSError, HTTPException, sqlite3.Error, ValueError):
+    except (OSError, HTTPException, MySQLError, ValueError):
         return False
 
 
@@ -367,8 +395,10 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="Local laboratory simulation JSON API")
+    parser.add_argument("--init-db", action="store_true", help="检查 MySQL 连接并建表，不创建工作站或启动服务")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data", default=str(DEFAULT_DATA))
+    parser.add_argument("--simulations", help="Directory of simulation recipe JSON files")
     parser.add_argument(
         "--workcell", help="Path to an extended simulation workcell JSON file"
     )
@@ -378,6 +408,23 @@ def main():
         help="Allowed frontend origin; repeat for multiple origins (default: local port 5173)",
     )
     args = parser.parse_args()
+    if args.init_db:
+        try:
+            settings = config()
+            initialize(**settings)
+            with closing(Database(DEFAULT_DATA / "panel")) as db:
+                db.execute("CREATE TEMPORARY TABLE labflow_check (id INT PRIMARY KEY)")
+                with db:
+                    db.execute("INSERT INTO labflow_check VALUES(1)")
+                    db.execute("UPDATE labflow_check SET id=2 WHERE id=1")
+                    db.execute("DELETE FROM labflow_check WHERE id=2")
+                version = db.execute("SELECT VERSION()").fetchone()[0]
+                count = db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+        except (MySQLError, OSError, ValueError, TypeError) as exc:
+            parser.error(f"MySQL 初始化失败，请检查 .runtime/mysql.json、目标数据库和权限。{exc}")
+        print(f"MySQL {version} 连接成功，{settings['host']}:{settings['port']}/{settings['database']}，"
+              f"已检查 {len(definitions())} 张表，已有 {count} 个批次。")
+        return
     try:
         origins = sorted(
             {
@@ -393,6 +440,7 @@ def main():
         parser.error(str(exc))
     options = {
         "port": args.port,
+        "simulations": str(Path(args.simulations).resolve()) if args.simulations else None,
         "workcell": (
             str(Path(args.workcell).resolve()) if args.workcell is not None else None
         ),
@@ -402,7 +450,7 @@ def main():
     server = None
     try:
         try:
-            service = PanelService(args.data, workcell_path=args.workcell)
+            service = PanelService(args.data, workcell_path=args.workcell, simulations_path=args.simulations)
         except DatabaseInUseError as exc:
             if matches_running_backend(exc.path, options):
                 print(
@@ -415,6 +463,8 @@ def main():
                 "请使用已运行的服务，或在原终端按 Ctrl+C 停止后再启动。"
                 "独立实例需要同时使用不同的 --data 和 --port。"
             )
+        except MySQLError as exc:
+            parser.error(f"后端未启动，请检查 .runtime/mysql.json、MySQL 连接和建表权限。{exc}")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             parser.error(f"后端未启动：工作站配置或运行数据无法加载：{exc}")
         try:

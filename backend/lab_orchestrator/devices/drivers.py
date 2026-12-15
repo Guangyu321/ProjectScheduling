@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 import copy
 import hashlib
-import sqlite3
+from ..persistence.database import Database
 from .driver.adapter import DriverAdapter
 from ..persistence.storage import digest
 
@@ -64,29 +64,20 @@ class DeviceRouter:
 
     def __init__(self, workcell, state_dir, registry, faults=None):
         directory = Path(state_dir).resolve()
-        directory.mkdir(parents=True, exist_ok=True)
-        self.path = directory / "routes.sqlite"
+        self.path = directory / "routes"
         self.drivers = {}
         self.config = copy.deepcopy(workcell)
         self.db = None
         try:
-            self.db = sqlite3.connect(self.path)
-            self.db.row_factory = sqlite3.Row
-            self.db.execute("PRAGMA synchronous=FULL")
-            self.db.execute(
-                "CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY,device_id TEXT NOT NULL,payload_hash TEXT NOT NULL)"
-            )
-            self.db.commit()
+            self.db = Database(self.path, ("routes",))
             for config in self.config["devices"]:
                 key = config["id"]
                 if key in self.drivers:
                     raise ValueError("Duplicate device id")
                 config = dict(config, faults=faults or {})
-                filename = (
-                    hashlib.sha256(key.encode("utf-8")).hexdigest()[:24] + ".sqlite"
-                )
+                device_scope = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
                 self.drivers[key] = registry.create(
-                    config["driver"], config, directory / filename
+                    config["driver"], config, directory / device_scope
                 )
         except BaseException:
             self.close()
@@ -113,7 +104,7 @@ class DeviceRouter:
         payload_hash = digest(step)
         with self.db:
             prior = self.db.execute(
-                "SELECT * FROM routes WHERE id=?", (command_id,)
+                "SELECT * FROM routes WHERE scope_id=@scope_id AND id=%s", (command_id,)
             ).fetchone()
             if prior and (
                 prior["device_id"] != device_id or prior["payload_hash"] != payload_hash
@@ -121,14 +112,14 @@ class DeviceRouter:
                 raise ValueError("Command routing identity conflict")
             if not prior:
                 self.db.execute(
-                    "INSERT INTO routes VALUES(?,?,?)",
+                    "INSERT INTO routes VALUES(@scope_id,%s,%s,%s)",
                     (command_id, device_id, payload_hash),
                 )
         return self.drivers[device_id].submit(command_id, step, now)
 
     def query(self, command_id, now):
         row = self.db.execute(
-            "SELECT device_id FROM routes WHERE id=?", (command_id,)
+            "SELECT device_id FROM routes WHERE scope_id=@scope_id AND id=%s", (command_id,)
         ).fetchone()
         if not row:
             return {"state": "unknown"}

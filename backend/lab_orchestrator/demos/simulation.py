@@ -93,7 +93,7 @@ small{color:#687b8c}.legend span{display:inline-block;margin-right:24px}a{color:
 
 
 def run_demo(output_dir, faults=None):
-    """Run the two-plate example and save JSON, HTML and both SQLite databases.
+    """Run the two-plate example and save JSON and HTML reports with MySQL ledgers.
 
     Args:
         output_dir: New directory; existing paths are rejected to preserve runs.
@@ -105,10 +105,10 @@ def run_demo(output_dir, faults=None):
     flow = json.loads((EXAMPLES_DIR / "workflow.json").read_text(encoding="utf-8"))
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=False)
-    sim = Simulator(output / "devices.sqlite", faults=faults)
+    sim = Simulator(output / "devices", faults=faults)
     engine = None
     try:
-        engine = Engine(cell, output / "runtime.sqlite", sim)
+        engine = Engine(cell, output / "runtime", sim)
         engine.submit(flow, "demo")
         result = engine.run_until_complete()
         (output / "report.json").write_text(

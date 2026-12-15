@@ -1,10 +1,10 @@
 # 后端
 
-Python 3.11+ 标准库实现的模拟调度服务，不依赖前端目录。
+使用 Python 3.11+、PyMySQL 和 MySQL 8.0.23+ 的模拟调度服务，不依赖前端目录。
 
 ## 启动
 
-在本目录运行：
+先按[MySQL 配置步骤](MYSQL.md)准备 MySQL 和连接配置，再在本目录运行
 
 ```powershell
 python run.py
@@ -12,11 +12,27 @@ python run.py
 
 也可从项目根目录运行 `python backend/run.py`。默认 API 是 http://127.0.0.1:8765/api/v1/state ，后端不再返回页面。
 
-默认数据库仍为项目根目录 `.runtime/console/`，与拆分前一致，不受启动时工作目录影响。显式 `--data` 相对路径则相对于当前终端目录。
+默认工作站使用项目根目录 `.runtime/console/` 对应的 MySQL 数据，不受启动时工作目录影响。显式 `--data` 相对路径则相对于当前终端目录。
 
 如果用相同的端口、数据目录、工作站配置来源和前端来源重复运行 `backend/run.py`，启动入口会核实已有服务并打印访问地址。需要两个独立实例时，给第二个实例指定不同的 `--data` 和 `--port`。
 
-在设备管理中保存设备配置时，后台会更新数据目录中的 `workcell.json`。首次启动且该文件尚未生成时，后台读取 `backend/examples/workcell.json`。指定 `--workcell` 时，后台读取并更新指定的文件。设备配置与设备上下线控制均会在重启后保留。
+设备配置及上下线状态均持久化至 MySQL。workcell.json 和模拟流程 JSON 仅在工作站首次初始化时读取。
+
+### 持久化与 HTTP 查询
+
+`persistence/database.py` 管理连接、初始化和事务，`schema.sql` 定义表和索引，`storage.py` 管理控制器锁和事件，`repository.py` 统一处理设备、模板、模拟流程、批次和跨批次查询。控制器和设备使用逻辑路径生成 MySQL 数据范围标识，不创建本地数据库文件。每个运行中的设备账本使用独立连接，预演使用连接级临时表。运行测试请指向独立测试库，测试数据不会随临时目录自动删除。
+
+| 接口（前缀 /api/v1） | 用途 |
+| --- | --- |
+| GET /history、/events、/alarms/live、/alarms/history | 支持 q、run_id、state、start、end、limit、offset，事件支持 kind。起止时间使用 ISO 8601，含开始、不含结束，无时区按 UTC。limit 为 1 至 500，省略则返回所有匹配项 |
+| GET /devices、/devices/{id} | 设备列表支持 q、state，详情含板位、资源和配置版本 |
+| POST /devices、/devices/{id}/configuration、/devices/{id}/delete | 新增、修改、删除设备，校验 expected_revision |
+| GET /recipes/catalog、/recipes/draft | 模板目录和当前工作站草稿 |
+| POST /recipes、/recipes/rename、/recipes/delete、/recipes/draft | 模板保存、改名、软删除和草稿同步 |
+| GET /simulations | 用 q 搜索模拟流程名称或编号 |
+| POST /simulations、/simulations/update、/simulations/delete | 提交 actor、expected_version。新增版本填 0，更新和删除传 recipe_id 和选中版本。新增、更新附带 recipe |
+
+写请求使用 JSON 和 bootstrap 返回的 X-Control-Token。控制器只监听本机。MySQL 断开后需恢复连接并重启服务。
 
 模拟堆栈出板点和冰箱收板点可共用同一板位 ID 存放多块样品板。堆栈按装载顺序逐块出板，板位和设备资源仍逐动作独占。可在这两类点位设置 `plate_capacity` 为正整数来模拟实际容量，省略或设为 `null` 时不设置固定存板上限。普通工位始终只容纳一块板。
 
@@ -65,7 +81,9 @@ backend/
         scanner/               扫码 scan
         <设备>/simulation.py   各设备独立的 simulate_* 模拟接口与数据生成
     persistence/
-      storage.py                SQLite、事务、数据库锁、迁移、事件记录
+      database.py / schema.sql  MySQL 连接、建表、事务
+      repository.py             工作站增删改查
+      storage.py                数据库锁、元数据与事件
     demos/
       simulation.py             双板模拟演示、JSON 与时间线报告
     demo.py                     原演示命令的兼容入口
@@ -100,7 +118,7 @@ HTTP 请求通过 `api → application` 进入业务；应用服务组合 `workf
 
 调度器根据执行状态判断依赖和资源。实际派发在写事务内读取资源锁和板位后再次判断。状态接口按同一套规则生成 `schedule`，供操作员查看，在读状态时不会预约资源或发送设备命令。
 
-功能目录的 `__init__.py` 通常只声明包；设备驱动例外，各设备的 `__init__.py` 包含其具体驱动类，便于按设备查找和修改。公共快捷导入集中在总包的 `__init__.py`。共享路径通过 `paths.py` 获取，移动业务文件时无需修改各处 `__file__.parents` 层数。默认运行数据仍是项目根目录 `.runtime/console/`，原配置仍位于 `backend/examples/`。
+功能目录的 `__init__.py` 通常只声明包；设备驱动例外，各设备的 `__init__.py` 包含其具体驱动类，便于按设备查找和修改。公共快捷导入集中在总包的 `__init__.py`。共享路径通过 `paths.py` 获取，移动业务文件时无需修改各处 `__file__.parents` 层数。运行数据保存在 MySQL 中，默认工作站标识来自项目根目录的 `.runtime/console/`，初始化示例位于 `backend/examples/`。
 
 ## 修改设备动作
 
@@ -165,7 +183,7 @@ python -m lab_orchestrator.demos.device_dataflow --input input.json --output ../
 
 ## 测试和直接调用
 
-在本目录运行：
+先按[MySQL 配置步骤](MYSQL.md)准备 MySQL 和连接配置，再在本目录运行
 
 ```powershell
 python -m unittest discover -s tests -v

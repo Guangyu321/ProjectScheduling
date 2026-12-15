@@ -5,7 +5,7 @@ from collections import Counter
 import math
 from pathlib import Path
 import re
-import tempfile
+from uuid import uuid4
 
 from .recipe_program import MAX_ACTIONS, expand_program, parse_program, validate_control
 from .validation import require, index, require_available_route, validate
@@ -55,50 +55,6 @@ def operation_catalog(cell):
             }
         )
     return result
-
-
-def default_recipe(cell, flow):
-    first = flow["plates"][0]
-    operations = []
-    plate_steps = [step for step in flow["steps"] if step["plate_id"] == first["id"]]
-    for step, following in zip(plate_steps, [*plate_steps[1:], {}]):
-        step_id = step["id"].split(".", 1)[1]
-        timing = {key: step[key] for key in ("estimated_duration_s", "timeout_s")}
-        if step["kind"] == "transport":
-            target = step["target"]
-            if target == first["final_location"]:
-                target = FINAL_LOCATION
-            elif (
-                following.get("capability") == "liquid.transfer"
-                and following.get("location") == target
-            ):
-                target = NEXT_DEVICE
-            operations.append(
-                {
-                    "id": "robot_" + step_id.removeprefix("move_to_"),
-                    "capability": TRANSPORT_CAPABILITY,
-                    "device_id": cell["transport"]["robot_id"],
-                    "target": target,
-                    **timing,
-                }
-            )
-        else:
-            operations.append(
-                {
-                    "id": step_id,
-                    "capability": step["capability"],
-                    "method_id": step["parameters"].get("method_id", "SIM_SCAN_V1"),
-                    **timing,
-                }
-            )
-    return {
-        "id": "builtin_robot_demo",
-        "name": "机械臂转运双板示例",
-        "version": 3,
-        "execution_mode": "parallel",
-        "plates": copy.deepcopy(flow["plates"]),
-        "operations": operations,
-    }
 
 
 def _identifier(value, label):
@@ -382,24 +338,26 @@ def _compile(cell, recipe):
 
 def preview_recipe(cell, recipe):
     """Exercise the actual scheduler against isolated, fault-free simulated devices."""
+    from ..persistence.database import preview_tables
     from ..execution.engine import Engine
     from ..devices.drivers import DeviceRouter, default_registry
 
     flow = compile_recipe(cell, recipe)
     require_available_route(cell, flow)
     definitions = {s["id"]: s for s in flow["steps"]}
-    with tempfile.TemporaryDirectory(prefix="labflow-preview-") as directory:
-        simulator = DeviceRouter(cell, Path(directory) / "devices", default_registry())
+    directory = Path("preview") / uuid4().hex
+    with preview_tables():
+        simulator = DeviceRouter(cell, directory / "devices", default_registry())
         engine = None
         try:
-            engine = Engine(cell, Path(directory) / "runtime.sqlite", simulator)
+            engine = Engine(cell, directory / "runtime", simulator)
             engine.submit(flow, "preview")
             now = 0.0
             for _ in range(len(flow["steps"]) + 1):
                 engine.tick(now)
-                commands = engine.store.db.execute("SELECT * FROM commands").fetchall()
+                commands = engine.store.db.execute("SELECT * FROM commands WHERE scope_id=@scope_id ORDER BY started,step_id").fetchall()
                 if (
-                    engine.store.db.execute("SELECT state FROM runs").fetchone()[0]
+                    engine.store.db.execute("SELECT state FROM runs WHERE scope_id=@scope_id").fetchone()[0]
                     == "succeeded"
                 ):
                     flow = engine.workflow()

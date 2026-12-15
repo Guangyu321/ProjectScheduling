@@ -4,6 +4,9 @@ import json
 from ..persistence.storage import encode
 
 
+TERMINAL_RUN_STATES = ("succeeded", "partial", "cancelled")
+
+
 class ConflictError(ValueError):
     """The submitted state version or transition is no longer applicable."""
 
@@ -17,7 +20,7 @@ class Controls:
                 raise ConflictError(
                     "State changed; refresh before submitting this action"
                 )
-        run = self.store.db.execute("SELECT * FROM runs").fetchone()
+        run = self.store.db.execute("SELECT * FROM runs WHERE scope_id=@scope_id").fetchone()
         if not run:
             raise ConflictError("No batch has been submitted")
         return run
@@ -31,19 +34,21 @@ class Controls:
             "pause_requested",
             "resume_requested",
             "cancel_requested",
+            "run_terminated",
             "alarm_acknowledged",
             "recovery_resolved",
             "recovery_device_verified",
             "blocked",
             "command_reconciled",
             "run_succeeded",
+            "run_partial",
             "run_cancelled",
             "operator_recheck",
             "scheduling_blocked",
         )
-        placeholders = ",".join("?" for _ in kinds)
+        placeholders = ",".join("%s" for _ in kinds)
         return self.store.db.execute(
-            f"SELECT COALESCE(MAX(seq),0) FROM events WHERE kind IN ({placeholders})",
+            f"SELECT COALESCE(MAX(seq),0) FROM events WHERE scope_id=@scope_id AND kind IN ({placeholders})",
             kinds,
         ).fetchone()[0]
 
@@ -52,7 +57,7 @@ class Controls:
         with self.store.transaction():
             run = self._guard(actor, expected_version)
             if (
-                run["state"] in ("succeeded", "cancelled")
+                run["state"] in TERMINAL_RUN_STATES
                 or self.store.meta("control_intent", "run") == "cancel"
             ):
                 raise ConflictError("This batch cannot be paused")
@@ -70,9 +75,9 @@ class Controls:
                 or self.store.meta("control_intent") == "cancel"
             ):
                 raise ConflictError("Only a paused or pausing batch may resume")
-            if db.execute("SELECT 1 FROM recovery_cases WHERE state='open'").fetchone():
+            if db.execute("SELECT 1 FROM recovery_cases WHERE scope_id=@scope_id AND state='open'").fetchone():
                 raise ConflictError("Resolve open recovery cases first")
-            if db.execute("SELECT 1 FROM steps WHERE state='blocked'").fetchone():
+            if db.execute("SELECT 1 FROM steps WHERE scope_id=@scope_id AND state='blocked'").fetchone():
                 raise ConflictError("Uncertain actions still hold resources")
             self.store.set_meta("control_intent", "run")
             self.store.set_meta("scheduling_blocked", False)
@@ -86,38 +91,146 @@ class Controls:
             raise ValueError("Cancellation reason is required")
         with self.store.transaction() as db:
             run = self._guard(actor, expected_version)
-            if run["state"] in ("succeeded", "cancelled"):
+            if run["state"] in TERMINAL_RUN_STATES:
                 raise ConflictError("The batch has already ended")
-            self.store.set_meta("control_intent", "cancel")
-            db.execute("UPDATE steps SET state='cancelled' WHERE state='pending'")
-            self.store.event(
-                self.now,
-                "cancel_requested",
-                run["id"],
-                {"actor": actor, "reason": reason},
-            )
+            self._request_cancel(db, run["id"], actor, reason)
         self._refresh_run()
         return self.snapshot()
+
+    def _request_cancel(self, db, run_id, actor, reason):
+        if self.store.meta("control_intent") != "cancel":
+            self.store.set_meta("control_intent", "cancel")
+            db.execute("UPDATE steps SET state='cancelled' WHERE scope_id=@scope_id AND state='pending'")
+            self.store.event(
+                self.now, "cancel_requested", run_id, {"actor": actor, "reason": reason}
+            )
+
+    def terminate(self, *, actor, expected_version=None):
+        """End this simulation immediately, preserving the last recorded plate positions."""
+        with self.store.transaction() as db:
+            run = self._guard(actor, expected_version)
+            if run["state"] not in TERMINAL_RUN_STATES:
+                self.store.set_meta("control_intent", "cancel")
+                self.store.set_meta("scheduling_blocked", False)
+                db.execute("UPDATE runs SET state='cancelled' WHERE scope_id=@scope_id")
+                db.execute("UPDATE steps SET state='cancelled' WHERE scope_id=@scope_id AND state IN ('pending','dispatching','running','reconciling','blocked')")
+                db.execute(
+                    "UPDATE commands SET state='cancelled',ended=%s,result=%s WHERE scope_id=@scope_id AND state IN ('dispatching','running','reconciling','blocked')",
+                    (self.now, encode({"outcome": "terminated"})),
+                )
+                db.execute("DELETE FROM locks WHERE scope_id=@scope_id")
+                db.execute("UPDATE alarms SET state='resolved' WHERE scope_id=@scope_id AND state!='resolved'")
+                db.execute(
+                    "UPDATE recovery_cases SET state='resolved',decision='terminated',actor=%s WHERE scope_id=@scope_id AND state='open'",
+                    (actor,),
+                )
+                self.store.event(self.now, "run_terminated", run["id"], {"actor": actor})
+        return self.snapshot()
+
+    def _abandon_dependents(self, db, step_id):
+        dependencies_by_step = {
+            step["id"]: step["depends_on"]
+            for step in self.workflow()["steps"]
+        }
+        abandoned = {step_id}
+        while True:
+            dependents = {
+                item for item, dependencies in dependencies_by_step.items()
+                if abandoned.intersection(dependencies)
+            } - abandoned
+            if not dependents:
+                break
+            abandoned.update(dependents)
+        db.executemany(
+            "UPDATE steps SET state='abandoned' WHERE scope_id=@scope_id AND id=%s AND state='pending'",
+            [(item,) for item in sorted(abandoned - {step_id})],
+        )
 
     def acknowledge_alarm(self, command_id, *, actor, expected_version=None):
         """Acknowledge awareness without clearing the root cause or resource locks."""
         with self.store.transaction() as db:
             self._guard(actor, expected_version)
             alarm = db.execute(
-                "SELECT * FROM alarms WHERE command_id=?", (command_id,)
+                "SELECT * FROM alarms WHERE scope_id=@scope_id AND command_id=%s", (command_id,)
             ).fetchone()
             if not alarm:
                 raise ValueError("Alarm not found")
             if alarm["state"] == "resolved":
                 raise ConflictError("Alarm is already resolved")
             db.execute(
-                "UPDATE alarms SET state='acknowledged' WHERE command_id=?",
+                "UPDATE alarms SET state='acknowledged' WHERE scope_id=@scope_id AND command_id=%s",
                 (command_id,),
             )
             self.store.event(
                 self.now, "alarm_acknowledged", command_id, {"actor": actor}
             )
         return self.snapshot()
+
+    def _open_recovery(self, db, command_id):
+        command = db.execute(
+            """SELECT c.*,s.body FROM commands c JOIN steps s ON c.scope_id=s.scope_id AND c.step_id=s.id
+                 JOIN recovery_cases r ON r.scope_id=c.scope_id AND r.command_id=c.id
+                 WHERE c.scope_id=@scope_id AND c.id=%s AND c.state='blocked' AND r.state='open'""",
+            (command_id,),
+        ).fetchone()
+        if command is None:
+            raise ConflictError("This recovery case is no longer open")
+        return command, json.loads(command["body"])
+
+    def handle_fault(self, command_id, decision, *, actor, reason="", expected_version=None):
+        """Apply an operator choice to a failed step in the virtual workflow."""
+        next_states = {"retry": "pending", "continue": "continued", "skip": "skipped", "abandon": "abandoned"}
+        if decision not in next_states:
+            raise ValueError("Unsupported fault action")
+        if not isinstance(reason, str) or len(reason) > 2000:
+            raise ValueError("处理原因最多 2000 字")
+        reason = reason.strip()
+        if decision in ("retry", "continue") and not reason:
+            raise ValueError("请填写处理原因")
+        with self.store.transaction() as db:
+            run = self._guard(actor, expected_version)
+            if run["state"] in TERMINAL_RUN_STATES or self.store.meta("control_intent") == "cancel":
+                raise ConflictError("The batch is already ending")
+            _, step = self._open_recovery(db, command_id)
+            if decision == "abandon":
+                self._abandon_dependents(db, step["id"])
+
+            # Simulation can advance a skipped or accepted transfer to its planned
+            # destination. A retry or abandon uses the last reserved source.
+            if step["kind"] == "transport":
+                location = step["target"] if decision in ("continue", "skip") else step["source"]
+                if not self._position_has_capacity(db, location, step["plate_id"]):
+                    raise ConflictError("模拟板位已被占用")
+                self.store.move_plate(step["plate_id"], location)
+            else:
+                location = step["location"]
+
+            result = {"outcome": decision, "simulated_location": location}
+            self._close_command(db, command_id, step["id"], "cancelled", next_states[decision], result)
+            self._record_recovery(db, command_id, decision, actor, reason, result)
+            self.store.set_meta("control_intent", "run")
+            self.store.set_meta("scheduling_blocked", False)
+        self._refresh_run()
+        return self.snapshot()
+
+    def _close_command(self, db, command_id, step_id, command_state, step_state, result):
+        db.execute(
+            "UPDATE commands SET state=%s,ended=%s,result=%s WHERE scope_id=@scope_id AND id=%s",
+            (command_state, self.now, encode(result), command_id),
+        )
+        db.execute("UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", (step_state, step_id))
+        db.execute("DELETE FROM locks WHERE scope_id=@scope_id AND command_id=%s", (command_id,))
+        db.execute("UPDATE alarms SET state='resolved' WHERE scope_id=@scope_id AND command_id=%s", (command_id,))
+
+    def _record_recovery(self, db, command_id, decision, actor, reason, evidence):
+        db.execute(
+            "UPDATE recovery_cases SET state='resolved',decision=%s,actor=%s,reason=%s,evidence=%s WHERE scope_id=@scope_id AND command_id=%s",
+            (decision, actor, reason, encode(evidence), command_id),
+        )
+        self.store.event(
+            self.now, "recovery_resolved", command_id,
+            {"actor": actor, "decision": decision, "reason": reason, "evidence": evidence},
+        )
 
     def resolve(
         self, command_id, decision, *, actor, reason, evidence, expected_version=None
@@ -127,8 +240,8 @@ class Controls:
         The operator must verify the device has stopped and identify the plate
         and its observed location. This is an audited assertion, not telemetry.
         """
-        if decision not in ("completed", "not_started"):
-            raise ValueError("Decision must be completed or not_started")
+        if decision not in ("completed", "not_started", "retry", "abandon", "end"):
+            raise ValueError("Unsupported recovery decision")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
             raise ValueError("Recovery reason is required")
         if not isinstance(evidence, dict) or evidence.get("device_stopped") is not True:
@@ -141,38 +254,27 @@ class Controls:
         ):
             raise ValueError("An observation record is required")
         with self.store.transaction() as db:
-            self._guard(actor, expected_version)
-            case = db.execute(
-                "SELECT * FROM recovery_cases WHERE command_id=?", (command_id,)
-            ).fetchone()
-            command = db.execute(
-                "SELECT * FROM commands WHERE id=?", (command_id,)
-            ).fetchone()
-            if (
-                not case
-                or case["state"] != "open"
-                or not command
-                or command["state"] != "blocked"
-            ):
-                raise ConflictError("This recovery case is no longer open")
-            step = json.loads(
-                db.execute(
-                    "SELECT body FROM steps WHERE id=?", (command["step_id"],)
-                ).fetchone()[0]
-            )
-            required_location = (
-                (step["target"] if decision == "completed" else step["source"])
-                if step["kind"] == "transport"
-                else step["location"]
-            )
+            run = self._guard(actor, expected_version)
+            cancelling = self.store.meta("control_intent") == "cancel"
+            if cancelling and decision in ("retry", "abandon"):
+                raise ConflictError("The batch is already ending")
+            command, step = self._open_recovery(db, command_id)
+            observed_location = evidence.get("location")
+            if step["kind"] != "transport":
+                valid_locations = (step["location"],)
+            elif decision in ("abandon", "end"):
+                valid_locations = (step["source"], step["target"], step["device_id"] + ".slot1")
+            else:
+                valid_locations = (step["target"] if decision == "completed" else step["source"],)
             if (
                 evidence.get("plate_id") != step["plate_id"]
-                or evidence.get("location") != required_location
+                or observed_location not in valid_locations
+                or observed_location not in self.scheduler.locations
             ):
                 raise ValueError(
                     "Plate identity or observed location does not match this decision"
                 )
-            if not self._position_has_capacity(db, required_location, step["plate_id"]):
+            if not self._position_has_capacity(db, observed_location, step["plate_id"]):
                 raise ConflictError(
                     "The observed location is occupied by another plate"
                 )
@@ -187,7 +289,7 @@ class Controls:
                     manual_observation=True,
                 )
                 if step["kind"] == "transport":
-                    result["confirmed_location"] = required_location
+                    result["confirmed_location"] = observed_location
                 if (
                     step["capability"] == "identity.scan"
                     and evidence.get("barcode")
@@ -213,45 +315,24 @@ class Controls:
                     command, step, {"ended": self.now, "result": result}
                 )
             else:
-                db.execute(
-                    "UPDATE commands SET state='not_started',ended=?,result=? WHERE id=?",
-                    (
-                        self.now,
-                        encode({"manual_observation": True, "outcome": "not_started"}),
-                        command_id,
-                    ),
+                command_state = "not_started"
+                next_state = "cancelled" if cancelling else "pending"
+                if decision == "end":
+                    self._request_cancel(db, run["id"], actor, reason)
+                    command_state = next_state = "cancelled"
+                elif decision == "abandon":
+                    self._abandon_dependents(db, step["id"])
+                    command_state, next_state = "cancelled", "abandoned"
+                outcome = "not_started" if decision == "retry" else decision
+                self.store.move_plate(step["plate_id"], observed_location)
+                self._close_command(
+                    db, command_id, step["id"], command_state, next_state,
+                    {"manual_observation": True, "outcome": outcome},
                 )
-                next_state = (
-                    "cancelled"
-                    if self.store.meta("control_intent") == "cancel"
-                    else "pending"
-                )
-                db.execute(
-                    "UPDATE steps SET state=? WHERE id=?", (next_state, step["id"])
-                )
-                self.store.move_plate(step["plate_id"], required_location)
-                db.execute("DELETE FROM locks WHERE command_id=?", (command_id,))
-                db.execute(
-                    "UPDATE alarms SET state='resolved' WHERE command_id=?",
-                    (command_id,),
-                )
-            db.execute(
-                "UPDATE recovery_cases SET state='resolved',decision=?,actor=?,reason=?,evidence=? WHERE command_id=?",
-                (decision, actor, reason, encode(evidence), command_id),
-            )
+            self._record_recovery(db, command_id, decision, actor, reason, evidence)
             if self.store.meta("control_intent") != "cancel":
-                self.store.set_meta("control_intent", "pause")
+                intent = "run" if decision in ("retry", "abandon") else "pause"
+                self.store.set_meta("control_intent", intent)
             self.store.set_meta("scheduling_blocked", False)
-            self.store.event(
-                self.now,
-                "recovery_resolved",
-                command_id,
-                {
-                    "actor": actor,
-                    "decision": decision,
-                    "reason": reason,
-                    "evidence": evidence,
-                },
-            )
         self._refresh_run()
         return self.snapshot()

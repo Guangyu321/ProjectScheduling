@@ -6,8 +6,8 @@ import math
 from pathlib import Path
 from uuid import uuid4
 from ..persistence.storage import Store, digest, encode
-from .controls import Controls
-from .scheduler import Scheduler
+from .controls import Controls, TERMINAL_RUN_STATES
+from .scheduler import SATISFIED_STEP_STATES, Scheduler
 from ..workflows.validation import validate
 
 
@@ -45,29 +45,29 @@ class Engine(Controls):
         body_hash = digest(workflow)
         with self.store.transaction() as db:
             prior = db.execute(
-                "SELECT * FROM runs WHERE request_key=?", (key,)
+                "SELECT * FROM runs WHERE scope_id=@scope_id AND request_key=%s", (key,)
             ).fetchone()
             if prior:
                 if prior["payload_hash"] != body_hash:
                     raise ValueError("Idempotency key payload conflict")
                 return prior["id"]
-            if db.execute("SELECT 1 FROM runs").fetchone():
+            if db.execute("SELECT 1 FROM runs WHERE scope_id=@scope_id").fetchone():
                 raise ValueError(
                     "v0.1 supports one batch per database; use a new database for another batch"
                 )
             run_id = str(uuid4())
             db.execute(
-                "INSERT INTO runs VALUES(?,?,?,?,?)",
+                "INSERT INTO runs VALUES(@scope_id,%s,%s,%s,%s,%s)",
                 (run_id, key, body_hash, encode(workflow), "running"),
             )
             for step in workflow["steps"]:
                 db.execute(
-                    "INSERT INTO steps VALUES(?,?,?,?)",
+                    "INSERT INTO steps VALUES(@scope_id,%s,%s,%s,%s)",
                     (step["id"], run_id, encode(step), "pending"),
                 )
             for order, plate in enumerate(workflow["plates"], start=1):
                 db.execute(
-                    "INSERT INTO plates VALUES(?,?,?,?)",
+                    "INSERT INTO plates VALUES(@scope_id,%s,%s,%s,%s)",
                     (plate["id"], plate["initial_location"], "known", order),
                 )
             self.store.event(
@@ -84,26 +84,26 @@ class Engine(Controls):
     def _block(self, command, step, reason):
         with self.store.transaction() as db:
             prior = db.execute(
-                "SELECT state FROM commands WHERE id=?", (command["id"],)
+                "SELECT state FROM commands WHERE scope_id=@scope_id AND id=%s", (command["id"],)
             ).fetchone()[0]
             db.execute(
-                "UPDATE commands SET state=? WHERE id=?", ("blocked", command["id"])
+                "UPDATE commands SET state=%s WHERE scope_id=@scope_id AND id=%s", ("blocked", command["id"])
             )
-            db.execute("UPDATE steps SET state=? WHERE id=?", ("blocked", step["id"]))
-            db.execute("UPDATE runs SET state=?", ("blocked",))
+            db.execute("UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("blocked", step["id"]))
+            db.execute("UPDATE runs SET state=%s WHERE scope_id=@scope_id", ("blocked",))
             if self.store.meta("control_intent") != "cancel":
                 self.store.set_meta("control_intent", "pause")
             db.execute(
-                "INSERT INTO recovery_cases VALUES(?, 'open', NULL, NULL, ?, '{}') ON CONFLICT(command_id) DO UPDATE SET state='open',reason=excluded.reason",
+                "INSERT INTO recovery_cases VALUES(@scope_id,%s, 'open', NULL, NULL, %s, '{}') AS new ON DUPLICATE KEY UPDATE state='open',reason=new.reason",
                 (command["id"], reason),
             )
             if step["kind"] == "transport":
                 db.execute(
-                    "UPDATE plates SET certainty=? WHERE id=?",
+                    "UPDATE plates SET certainty=%s WHERE scope_id=@scope_id AND id=%s",
                     ("unknown", step["plate_id"]),
                 )
             db.execute(
-                "INSERT INTO alarms VALUES(?,?,?) ON CONFLICT(command_id) DO UPDATE SET reason=excluded.reason,state=CASE WHEN alarms.state='acknowledged' THEN 'acknowledged' ELSE excluded.state END",
+                "INSERT INTO alarms VALUES(@scope_id,%s,%s,%s,'') AS new ON DUPLICATE KEY UPDATE reason=new.reason,state=CASE WHEN alarms.state='acknowledged' THEN 'acknowledged' ELSE new.state END",
                 (command["id"], reason, "open"),
             )
             if prior != "blocked":
@@ -147,7 +147,7 @@ class Engine(Controls):
         result = evidence["result"]
         if step["kind"] == "transport":
             plate = db.execute(
-                "SELECT location FROM plates WHERE id=?", (step["plate_id"],)
+                "SELECT location FROM plates WHERE scope_id=@scope_id AND id=%s", (step["plate_id"],)
             ).fetchone()
             if plate["location"] != step["source"] or not self._position_has_capacity(
                 db, step["target"], step["plate_id"]
@@ -157,13 +157,13 @@ class Engine(Controls):
                 )
             self.store.move_plate(step["plate_id"], step["target"])
         db.execute(
-            "UPDATE commands SET state=?,ended=?,result=? WHERE id=?",
+            "UPDATE commands SET state=%s,ended=%s,result=%s WHERE scope_id=@scope_id AND id=%s",
             ("succeeded", ended, encode(result), command["id"]),
         )
-        db.execute("UPDATE steps SET state=? WHERE id=?", ("succeeded", step["id"]))
-        db.execute("DELETE FROM locks WHERE command_id=?", (command["id"],))
+        db.execute("UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("succeeded", step["id"]))
+        db.execute("DELETE FROM locks WHERE scope_id=@scope_id AND command_id=%s", (command["id"],))
         db.execute(
-            "UPDATE alarms SET state=? WHERE command_id=?", ("resolved", command["id"])
+            "UPDATE alarms SET state=%s WHERE scope_id=@scope_id AND command_id=%s", ("resolved", command["id"])
         )
         self.store.event(
             self.now,
@@ -173,18 +173,18 @@ class Engine(Controls):
         )
 
         case = db.execute(
-            "SELECT state FROM recovery_cases WHERE command_id=?", (command["id"],)
+            "SELECT state FROM recovery_cases WHERE scope_id=@scope_id AND command_id=%s", (command["id"],)
         ).fetchone()
         if case and case["state"] == "open" and not result.get("manual_observation"):
             self.store.event(self.now, "recovery_device_verified", command["id"])
         db.execute(
-            "UPDATE recovery_cases SET state='resolved',decision=COALESCE(decision,'device_verified') WHERE command_id=?",
+            "UPDATE recovery_cases SET state='resolved',decision=COALESCE(decision,'device_verified') WHERE scope_id=@scope_id AND command_id=%s",
             (command["id"],),
         )
 
     def _position_has_capacity(self, db, location, plate_id):
         others = db.execute(
-            "SELECT location FROM plates WHERE location=? AND id!=?",
+            "SELECT location FROM plates WHERE scope_id=@scope_id AND location=%s AND id!=%s",
             (location, plate_id),
         )
         return self.scheduler.has_capacity(
@@ -194,12 +194,12 @@ class Engine(Controls):
     def _poll(self):
         db = self.store.db
         commands = db.execute(
-            "SELECT * FROM commands WHERE state NOT IN ('succeeded','not_started','cancelled') ORDER BY started,id"
+            "SELECT * FROM commands WHERE scope_id=@scope_id AND state NOT IN ('succeeded','not_started','cancelled') ORDER BY started,id"
         ).fetchall()
         for command in commands:
             step = json.loads(
                 db.execute(
-                    "SELECT body FROM steps WHERE id=?", (command["step_id"],)
+                    "SELECT body FROM steps WHERE scope_id=@scope_id AND id=%s", (command["step_id"],)
                 ).fetchone()[0]
             )
             try:
@@ -218,18 +218,18 @@ class Engine(Controls):
             ):
                 with self.store.transaction():
                     db.execute(
-                        "UPDATE commands SET state=? WHERE id=?",
+                        "UPDATE commands SET state=%s WHERE scope_id=@scope_id AND id=%s",
                         ("running", command["id"]),
                     )
                     db.execute(
-                        "UPDATE steps SET state=? WHERE id=?", ("running", step["id"])
+                        "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("running", step["id"])
                     )
                     db.execute(
-                        "UPDATE alarms SET state=? WHERE command_id=?",
+                        "UPDATE alarms SET state=%s WHERE scope_id=@scope_id AND command_id=%s",
                         ("resolved", command["id"]),
                     )
                     db.execute(
-                        "UPDATE recovery_cases SET state='resolved',decision='device_running' WHERE command_id=?",
+                        "UPDATE recovery_cases SET state='resolved',decision='device_running' WHERE scope_id=@scope_id AND command_id=%s",
                         (command["id"],),
                     )
                     if command["state"] != "running":
@@ -253,20 +253,20 @@ class Engine(Controls):
 
     def _refresh_run(self):
         db = self.store.db
-        run = db.execute("SELECT * FROM runs").fetchone()
+        run = db.execute("SELECT * FROM runs WHERE scope_id=@scope_id").fetchone()
         if not run:
             return
-        if run["state"] in ("succeeded", "cancelled"):
+        if run["state"] in TERMINAL_RUN_STATES:
             return
-        states = [r[0] for r in db.execute("SELECT state FROM steps")]
+        states = [r[0] for r in db.execute("SELECT state FROM steps WHERE scope_id=@scope_id")]
         intent = self.store.meta("control_intent", "run")
         active = any(s in ("dispatching", "running", "reconciling") for s in states)
         if "blocked" in states:
             state = "blocked"
         elif intent == "cancel":
             state = "cancelling" if active else "cancelled"
-        elif all(s == "succeeded" for s in states):
-            state = "succeeded"
+        elif all(s in (*SATISFIED_STEP_STATES, "abandoned") for s in states):
+            state = "succeeded" if all(s == "succeeded" for s in states) else "partial"
         elif intent == "pause":
             state = "pausing" if active else "paused"
         elif self.store.meta("scheduling_blocked", False):
@@ -275,7 +275,7 @@ class Engine(Controls):
             state = "running"
         if state != run["state"]:
             with self.store.transaction():
-                db.execute("UPDATE runs SET state=?", (state,))
+                db.execute("UPDATE runs SET state=%s WHERE scope_id=@scope_id", (state,))
                 self.store.event(self.now, "run_" + state, run["id"])
 
     def _bind_route(self, db, step, route):
@@ -292,10 +292,10 @@ class Engine(Controls):
             if definition["id"] in updates:
                 definition.update(updates[definition["id"]])
                 db.execute(
-                    "UPDATE steps SET body=? WHERE id=?",
+                    "UPDATE steps SET body=%s WHERE scope_id=@scope_id AND id=%s",
                     (encode(definition), definition["id"]),
                 )
-        db.execute("UPDATE runs SET body=?", (encode(workflow),))
+        db.execute("UPDATE runs SET body=%s WHERE scope_id=@scope_id", (encode(workflow),))
         self.store.event(
             self.now,
             "auto_device_assigned",
@@ -305,9 +305,9 @@ class Engine(Controls):
 
     def _reserve(self, step, route):
         with self.store.transaction() as db:
-            held = {row["resource"] for row in db.execute("SELECT resource FROM locks")}
+            held = {row["resource"] for row in db.execute("SELECT resource FROM locks WHERE scope_id=@scope_id")}
             plates = db.execute(
-                "SELECT * FROM plates ORDER BY position_order,id"
+                "SELECT * FROM plates WHERE scope_id=@scope_id ORDER BY position_order,id"
             ).fetchall()
             positions = {plate["id"]: plate["location"] for plate in plates}
             certainty = {plate["id"]: plate["certainty"] for plate in plates}
@@ -321,11 +321,11 @@ class Engine(Controls):
                 step = chosen
             command_id = str(uuid4())
             attempt = db.execute(
-                "SELECT COALESCE(MAX(attempt),0)+1 FROM commands WHERE step_id=?",
+                "SELECT COALESCE(MAX(attempt),0)+1 FROM commands WHERE scope_id=@scope_id AND step_id=%s",
                 (step["id"],),
             ).fetchone()[0]
             db.execute(
-                "INSERT INTO commands VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO commands VALUES(@scope_id,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     command_id,
                     step["id"],
@@ -338,14 +338,14 @@ class Engine(Controls):
                 ),
             )
             db.executemany(
-                "INSERT INTO locks VALUES(?,?)", [(r, command_id) for r in required]
+                "INSERT INTO locks VALUES(@scope_id,%s,%s)", [(r, command_id) for r in required]
             )
             db.execute(
-                "UPDATE steps SET state=? WHERE id=?", ("dispatching", step["id"])
+                "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("dispatching", step["id"])
             )
             if step["kind"] == "transport":
                 db.execute(
-                    "UPDATE plates SET certainty=? WHERE id=?",
+                    "UPDATE plates SET certainty=%s WHERE scope_id=@scope_id AND id=%s",
                     ("unknown", step["plate_id"]),
                 )
             self.store.event(
@@ -367,7 +367,7 @@ class Engine(Controls):
         db = self.store.db
         if self.run_state() != "running":
             return
-        rows = db.execute("SELECT * FROM steps ORDER BY id").fetchall()
+        rows = db.execute("SELECT * FROM steps WHERE scope_id=@scope_id ORDER BY id").fetchall()
         states = {row["id"]: row["state"] for row in rows}
         definitions = (
             json.loads(row["body"]) for row in rows if row["state"] == "pending"
@@ -385,11 +385,11 @@ class Engine(Controls):
             except Exception as exc:
                 with self.store.transaction():
                     db.execute(
-                        "UPDATE commands SET state=? WHERE id=?",
+                        "UPDATE commands SET state=%s WHERE scope_id=@scope_id AND id=%s",
                         ("reconciling", command_id),
                     )
                     db.execute(
-                        "UPDATE steps SET state=? WHERE id=?",
+                        "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s",
                         ("reconciling", step["id"]),
                     )
                     self.store.event(
@@ -399,16 +399,16 @@ class Engine(Controls):
                         {"command_id": command_id, "reason": str(exc)},
                     )
                 self._poll()
-                if db.execute("SELECT state FROM runs").fetchone()[0] == "blocked":
+                if db.execute("SELECT state FROM runs WHERE scope_id=@scope_id").fetchone()[0] == "blocked":
                     break
             else:
                 with self.store.transaction():
                     db.execute(
-                        "UPDATE commands SET state=? WHERE id=?",
+                        "UPDATE commands SET state=%s WHERE scope_id=@scope_id AND id=%s",
                         ("running", command_id),
                     )
                     db.execute(
-                        "UPDATE steps SET state=? WHERE id=?", ("running", step["id"])
+                        "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("running", step["id"])
                     )
                     self.store.event(
                         self.now,
@@ -424,17 +424,17 @@ class Engine(Controls):
         self._poll()
 
     def run_state(self):
-        run = self.store.db.execute("SELECT state FROM runs").fetchone()
+        run = self.store.db.execute("SELECT state FROM runs WHERE scope_id=@scope_id").fetchone()
         return run["state"] if run else "empty"
 
     def workflow(self):
-        run = self.store.db.execute("SELECT body FROM runs").fetchone()
+        run = self.store.db.execute("SELECT body FROM runs WHERE scope_id=@scope_id").fetchone()
         return json.loads(run["body"]) if run else None
 
     def inspect_schedule(self, snapshot, *, service_error=None):
         states = {step["id"]: step["state"] for step in snapshot["steps"]}
         rows = self.store.db.execute(
-            "SELECT body FROM steps WHERE state='pending' ORDER BY id"
+            "SELECT body FROM steps WHERE scope_id=@scope_id AND state='pending' ORDER BY id"
         )
         definitions = (json.loads(row["body"]) for row in rows)
         run_state = (
@@ -456,20 +456,20 @@ class Engine(Controls):
         """Run bounded one-second simulation ticks; return on success or blocking."""
         if type(max_ticks) is not int or max_ticks <= 0:
             raise ValueError("max_ticks must be a positive integer")
-        if not self.store.db.execute("SELECT 1 FROM runs").fetchone():
+        if not self.store.db.execute("SELECT 1 FROM runs WHERE scope_id=@scope_id").fetchone():
             raise ValueError("Submit a workflow first")
         for _ in range(max_ticks):
             self.tick(self.now)
             result = self.snapshot()
-            if result["state"] in ("succeeded", "blocked", "paused", "cancelled"):
+            if result["state"] in (*TERMINAL_RUN_STATES, "blocked", "paused"):
                 return result
             active = self.store.db.execute(
-                "SELECT 1 FROM commands WHERE state IN ('dispatching','running','reconciling')"
+                "SELECT 1 FROM commands WHERE scope_id=@scope_id AND state IN ('dispatching','running','reconciling')"
             ).fetchone()
             if not active:
                 with self.store.transaction():
                     self.store.set_meta("scheduling_blocked", True)
-                    self.store.db.execute("UPDATE runs SET state=?", ("blocked",))
+                    self.store.db.execute("UPDATE runs SET state=%s WHERE scope_id=@scope_id", ("blocked",))
                     self.store.event(
                         self.now,
                         "scheduling_blocked",
@@ -488,18 +488,18 @@ class Engine(Controls):
     def snapshot(self):
         """Return serializable state, actual intervals, alarms and audit events."""
         db = self.store.db
-        run = db.execute("SELECT * FROM runs").fetchone()
+        run = db.execute("SELECT * FROM runs WHERE scope_id=@scope_id").fetchone()
         plates = db.execute(
-            "SELECT * FROM plates ORDER BY position_order,id"
+            "SELECT * FROM plates WHERE scope_id=@scope_id ORDER BY position_order,id"
         ).fetchall()
         commands = []
-        for row in db.execute("SELECT * FROM commands ORDER BY started,step_id"):
+        for row in db.execute("SELECT * FROM commands WHERE scope_id=@scope_id ORDER BY started,step_id"):
             item = dict(row)
             item["resources"] = json.loads(item["resources"])
             item["result"] = json.loads(item["result"]) if item["result"] else None
             commands.append(item)
         events = []
-        for row in db.execute("SELECT * FROM events ORDER BY seq"):
+        for row in db.execute("SELECT * FROM events WHERE scope_id=@scope_id ORDER BY seq"):
             item = dict(row)
             item["body"] = json.loads(item["body"])
             events.append(item)
@@ -511,19 +511,19 @@ class Engine(Controls):
             "control_intent": self.store.meta("control_intent", "run"),
             "recoveries": [
                 {**dict(r), "evidence": json.loads(r["evidence"])}
-                for r in db.execute("SELECT * FROM recovery_cases ORDER BY command_id")
+                for r in db.execute("SELECT * FROM recovery_cases WHERE scope_id=@scope_id ORDER BY command_id")
             ],
             "positions": {p["id"]: p["location"] for p in plates},
             "certainty": {p["id"]: p["certainty"] for p in plates},
             "steps": [
-                dict(r) for r in db.execute("SELECT id,state FROM steps ORDER BY id")
+                dict(r) for r in db.execute("SELECT id,state FROM steps WHERE scope_id=@scope_id ORDER BY id")
             ],
             "commands": commands,
             "locks": [
-                dict(r) for r in db.execute("SELECT * FROM locks ORDER BY resource")
+                dict(r) for r in db.execute("SELECT * FROM locks WHERE scope_id=@scope_id ORDER BY resource")
             ],
             "alarms": [
-                dict(r) for r in db.execute("SELECT * FROM alarms ORDER BY command_id")
+                dict(r) for r in db.execute("SELECT command_id,reason,state FROM alarms WHERE scope_id=@scope_id ORDER BY command_id")
             ],
             "events": events,
         }
