@@ -21,6 +21,15 @@ class DriverAdapter(Simulator):
     """
 
     def __init__(self, config, path, device=None):
+        """
+        创建仅用于模拟的驱动适配器，核对设备标识并初始化设备和命令账本。
+        Args:
+            config (dict): 含设备标识、类型和能力列表的配置。
+            path (str 或 Path): 用于区分数据库记录范围的逻辑路径。
+            device (DriverBase 或 None): 注入的模拟设备，缺省时根据配置创建，默认为 None。
+        Returns:
+            None: 无返回值。
+        """
         self.config = copy.deepcopy(config)
         self.device = device if device is not None else create_device(self.config)
         self._closed_event = Event()
@@ -42,6 +51,13 @@ class DriverAdapter(Simulator):
             raise
 
     def _check_open(self, now):
+        """
+        检查适配器是否打开以及时间是否合法，记录已见的最大虚拟时间。
+        Args:
+            now (float): 当前虚拟时间，单位为秒。
+        Returns:
+            None: 无返回值。
+        """
         if self._closed_event.is_set():
             raise RuntimeError("Driver adapter is closed")
         if not finite_time(now):
@@ -49,7 +65,21 @@ class DriverAdapter(Simulator):
         self._now = max(self._now, now)
 
     def _callback(self, command_id):
+        """
+        为指定命令创建接收设备完成信息的回调。
+        Args:
+            command_id (str): 用于跟踪同一次执行的命令标识。
+        Returns:
+            Callable: 接收一份完成凭据并将其放入队列的函数。
+        """
         def completed(evidence):
+            """
+            复制完成凭据并入队，忽略适配器关闭后到达的回调。
+            Args:
+                evidence (dict): 设备返回的状态、结束时间和动作结果。
+            Returns:
+                None: 无返回值。
+            """
             if self._closed_event.is_set():
                 return
             try:
@@ -62,6 +92,14 @@ class DriverAdapter(Simulator):
 
     @staticmethod
     def _valid_evidence(command, evidence):
+        """
+        核对命令的结束时间、步骤和样品板标识以及动作特有的结果。
+        Args:
+            command (Row): 从账本读取的命令记录。
+            evidence (object): 待验证的设备回调内容。
+        Returns:
+            bool: 成功凭据满足该命令的校验要求时为 True。
+        """
         if not isinstance(evidence, dict) or evidence.get("state") != "succeeded":
             return False
         ended = evidence.get("ended")
@@ -99,18 +137,27 @@ class DriverAdapter(Simulator):
         return True
 
     def _drain(self):
+        """
+        读取回调队列并持久化有效结果，将无法验证的命令标记为未知。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         while True:
             try:
                 command_id, evidence = self._completions.get_nowait()
             except Empty:
                 break
             command = self.db.execute(
-                "SELECT * FROM driver_commands WHERE scope_id=@scope_id AND id=%s", (command_id,)
+                "SELECT * FROM driver_commands WHERE scope_id=@scope_id AND id=%s",
+                (command_id,),
             ).fetchone()
             if (
                 command is None
                 or self.db.execute(
-                    "SELECT 1 FROM actions WHERE scope_id=@scope_id AND id=%s", (command_id,)
+                    "SELECT 1 FROM actions WHERE scope_id=@scope_id AND id=%s",
+                    (command_id,),
                 ).fetchone()
             ):
                 continue
@@ -157,6 +204,13 @@ class DriverAdapter(Simulator):
             self._pending.discard(command_id)
 
     def _refresh_status(self):
+        """
+        根据命令记录、待处理回调和虚拟时间更新设备的未知、忙碌或空闲状态。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         unknown = (
             self.db.execute(
                 "SELECT 1 FROM actions WHERE scope_id=@scope_id AND fault='unknown' LIMIT 1"
@@ -170,8 +224,10 @@ class DriverAdapter(Simulator):
             ).fetchone()
             is not None
         )
-        unfinished = self.db.execute("""SELECT c.id,c.outcome FROM driver_commands c
-            LEFT JOIN actions a ON a.scope_id=c.scope_id AND a.id=c.id WHERE c.scope_id=@scope_id AND a.id IS NULL""").fetchall()
+        unfinished = self.db.execute(
+            """SELECT c.id,c.outcome FROM driver_commands c
+            LEFT JOIN actions a ON a.scope_id=c.scope_id AND a.id=c.id WHERE c.scope_id=@scope_id AND a.id IS NULL"""
+        ).fetchall()
         for row in unfinished:
             if row["outcome"] == "unknown" or row["id"] not in self._pending:
                 unknown = True
@@ -187,6 +243,15 @@ class DriverAdapter(Simulator):
         )
 
     def submit(self, command_id, step, now):
+        """
+        先记录命令再调用设备，重复提交相同命令时查询已有状态。
+        Args:
+            command_id (str): 用于跟踪同一次执行的命令标识。
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            now (float): 当前虚拟时间，单位为秒。
+        Returns:
+            dict: 命令状态为 running、succeeded 或 unknown，成功时附带结束时间和结果。
+        """
         self._check_open(now)
         step = copy.deepcopy(step)
         payload_hash = digest(step)
@@ -246,6 +311,14 @@ class DriverAdapter(Simulator):
         return {"state": "running"}
 
     def query(self, command_id, now):
+        """
+        处理待收回调并按虚拟时间查询命令，未到结束时间时保留运行状态。
+        Args:
+            command_id (str): 用于跟踪同一次执行的命令标识。
+            now (float): 当前虚拟时间，单位为秒。
+        Returns:
+            dict: 命令状态为 running、succeeded 或 unknown，成功时附带结束时间和结果。
+        """
         self._check_open(now)
         self._drain()
         if self.db.execute(
@@ -254,7 +327,8 @@ class DriverAdapter(Simulator):
             result = super().query(command_id, now)
         else:
             row = self.db.execute(
-                "SELECT outcome,fault FROM driver_commands WHERE scope_id=@scope_id AND id=%s", (command_id,)
+                "SELECT outcome,fault FROM driver_commands WHERE scope_id=@scope_id AND id=%s",
+                (command_id,),
             ).fetchone()
             running = (
                 row is not None
@@ -267,6 +341,13 @@ class DriverAdapter(Simulator):
         return result
 
     def describe(self):
+        """
+        列出适配器的设备类型、可用动作和控制能力。
+        Args:
+            无。
+        Returns:
+            dict: 驱动特性和设备支持的动作清单。
+        """
         return {
             **super().describe(),
             "name": type(self.device).__name__,
@@ -276,6 +357,13 @@ class DriverAdapter(Simulator):
         }
 
     def health(self):
+        """
+        汇总适配器连接状态和设备最新快照。
+        Args:
+            无。
+        Returns:
+            dict: 在线标志、模拟模式及设备同步数据。
+        """
         if not self._closed_event.is_set():
             self._drain()
             self._refresh_status()
@@ -286,6 +374,13 @@ class DriverAdapter(Simulator):
         }
 
     def execution_count(self):
+        """
+        合并新旧命令账本并按命令标识去重计数。
+        Args:
+            无。
+        Returns:
+            int: 当前设备记录的唯一命令数。
+        """
         if self._closed_event.is_set():
             raise RuntimeError("Driver adapter is closed")
         return self.db.execute(
@@ -293,6 +388,13 @@ class DriverAdapter(Simulator):
         ).fetchone()[0]
 
     def close(self):
+        """
+        停止接收回调并依次关闭设备和账本连接。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         if not self._closed_event.is_set():
             self._closed_event.set()
             try:

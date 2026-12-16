@@ -29,13 +29,28 @@ LABELS = {
 
 
 def operation_catalog(cell):
+    """
+    汇总工作站支持的操作及其可选设备。
+    Args:
+        cell (dict): 工作站的设备、板位、资源和转运配置。
+    Returns:
+        list: 按能力分组的动作选项及设备信息。
+    """
     robot_id = cell["transport"]["robot_id"]
     capabilities = {cap for d in cell["devices"] for cap in d["capabilities"]}
-    custom_names = {action["id"]: action["name"]
-                    for device in cell["devices"] for action in device.get("custom_actions", [])}
+    custom_names = {
+        action["id"]: action["name"]
+        for device in cell["devices"]
+        for action in device.get("custom_actions", [])
+    }
     result = []
-    for cap in sorted(capabilities, key=lambda cap: (cap != TRANSPORT_CAPABILITY, cap in custom_names, cap)):
-        label, method, duration = LABELS.get(cap, (custom_names.get(cap, cap), "SIM_METHOD_V1", 1))
+    for cap in sorted(
+        capabilities,
+        key=lambda cap: (cap != TRANSPORT_CAPABILITY, cap in custom_names, cap),
+    ):
+        label, method, duration = LABELS.get(
+            cap, (custom_names.get(cap, cap), "SIM_METHOD_V1", 1)
+        )
         devices = [
             d["id"]
             for d in cell["devices"]
@@ -58,6 +73,14 @@ def operation_catalog(cell):
 
 
 def _identifier(value, label):
+    """
+    校验标识长度为 1 至 80 位且仅含英文字母、数字、下划线或连字符。
+    Args:
+        value (str): 待检查的标识。
+        label (str): 错误消息中使用的字段名称。
+    Returns:
+        None: 无返回值。
+    """
     require(
         isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value),
         f"{label}仅允许 1–80 位字母、数字、下划线或连字符",
@@ -65,7 +88,14 @@ def _identifier(value, label):
 
 
 def compile_recipe(cell, recipe):
-    """Bind the enabled recipe actions without mutating input or live state."""
+    """
+    在不修改输入和运行状态的情况下将启用的流程动作绑定到设备。
+    Args:
+        cell (dict): 工作站的设备、板位、资源和转运配置。
+        recipe (dict): 包含样品板和动作序列的流程模板。
+    Returns:
+        dict: 可交给执行引擎的工作流。
+    """
     try:
         return _compile(cell, recipe)
     except (KeyError, TypeError, AttributeError) as exc:
@@ -73,15 +103,33 @@ def compile_recipe(cell, recipe):
 
 
 def _validate_action_fields(op, robot_id, reachable):
+    """
+    校验动作字段、时间参数及转运点位约束。
+    Args:
+        op (dict): 待处理的流程动作定义。
+        robot_id (str): 工作站转运机械臂标识。
+        reachable (set): 机械臂可达的板位标识集合。
+    Returns:
+        None: 无返回值。
+    """
     is_transport = op.get("capability") == TRANSPORT_CAPABILITY
     action_fields = {"source", "target"} if is_transport else {"location", "method_id"}
     base_fields = {
-        "id", "name", "custom", "enabled", "capability", "device_id",
-        "estimated_duration_s", "timeout_s",
+        "id",
+        "name",
+        "custom",
+        "enabled",
+        "capability",
+        "device_id",
+        "estimated_duration_s",
+        "timeout_s",
     }
     require(set(op) <= base_fields | action_fields, "实验步骤包含不支持的字段")
     action_name = op.get("name", "")
-    require(isinstance(action_name, str) and len(action_name) <= 100, "动作名称必须是最多 100 字的文本")
+    require(
+        isinstance(action_name, str) and len(action_name) <= 100,
+        "动作名称必须是最多 100 字的文本",
+    )
     custom = op.get("custom", False)
     require(type(custom) is bool, "自定义动作标记必须为布尔值")
     if custom:
@@ -91,48 +139,88 @@ def _validate_action_fields(op, robot_id, reachable):
         return
     if custom:
         require(op["capability"].strip(), f"动作「{action_name}」尚未绑定设备能力")
-    fields = ("device_id", "source", "target") if is_transport else ("device_id", "location")
+    fields = (
+        ("device_id", "source", "target") if is_transport else ("device_id", "location")
+    )
     for field in fields:
         require(isinstance(op.get(field, ""), str), f"{field} 必须是字符串")
     for field in ("estimated_duration_s", "timeout_s"):
         number = op.get(field)
         require(
-            type(number) in (int, float) and 0 < number <= 86400 and math.isfinite(number),
+            type(number) in (int, float)
+            and 0 < number <= 86400
+            and math.isfinite(number),
             "时长必须大于 0 且不超过 86400 秒",
         )
     require(op["timeout_s"] >= op["estimated_duration_s"], "超时时间不能小于预计时长")
     if is_transport:
         name = f"机械臂步骤 {op['id']}"
-        require(op.get("device_id", "") in ("", robot_id), f"{name}：请选择工作站机械臂")
-        require(op.get("target") in reachable | {NEXT_DEVICE, FINAL_LOCATION}, f"{name}：请选择可达的目标板位")
-        require(not op.get("source") or op["source"] in reachable, f"{name}：源板位不可达")
+        require(
+            op.get("device_id", "") in ("", robot_id), f"{name}：请选择工作站机械臂"
+        )
+        require(
+            op.get("target") in reachable | {NEXT_DEVICE, FINAL_LOCATION},
+            f"{name}：请选择可达的目标板位",
+        )
+        require(
+            not op.get("source") or op["source"] in reachable, f"{name}：源板位不可达"
+        )
     elif op["capability"] != "identity.scan":
         require(
-            isinstance(op.get("method_id"), str) and 0 < len(op["method_id"].strip()) <= 200,
+            isinstance(op.get("method_id"), str)
+            and 0 < len(op["method_id"].strip()) <= 200,
             "请填写方法标识（最多 200 字）",
         )
 
 
 def validate_custom_action(cell, action):
-    """Validate library properties independently of a recipe's plate route."""
-    require(isinstance(action, dict) and action.get("custom") is True, "请提供自定义动作")
+    """
+    独立校验动作库条目的设备能力、板位和参数，无需指定整条样品板路线。
+    Args:
+        cell (dict): 工作站的设备、板位、资源和转运配置。
+        action (dict): 待加入动作库的自定义动作定义。
+    Returns:
+        None: 无返回值。
+    """
+    require(
+        isinstance(action, dict) and action.get("custom") is True, "请提供自定义动作"
+    )
     _identifier(action.get("id"), "动作标识")
     require(action.get("enabled", True) is True, "节点库动作必须启用")
     travel = cell["transport"]
-    _validate_action_fields(action, travel["robot_id"], set(travel["reachable_locations"]))
+    _validate_action_fields(
+        action, travel["robot_id"], set(travel["reachable_locations"])
+    )
     capability = action["capability"]
-    entry = next((item for item in operation_catalog(cell) if item["capability"] == capability), None)
+    entry = next(
+        (item for item in operation_catalog(cell) if item["capability"] == capability),
+        None,
+    )
     require(entry is not None, "工作站不支持所选执行能力")
     device = action.get("device_id")
     require(not device or device in entry["devices"], "所选设备不支持此执行能力")
     if capability != TRANSPORT_CAPABILITY:
         location = action.get("location")
         devices = {device} if device else set(entry["devices"])
-        require(any(slot["device_id"] in devices and (not location or location == slot["id"])
-                    for slot in cell["locations"]), "操作板位与所选设备或执行能力不匹配")
+        require(
+            any(
+                slot["device_id"] in devices
+                and (not location or location == slot["id"])
+                for slot in cell["locations"]
+            ),
+            "操作板位与所选设备或执行能力不匹配",
+        )
 
 
 def _compile(cell, recipe):
+    """
+    按样品板展开流程并绑定设备，生成串行或并行的步骤依赖。
+    Args:
+        cell (dict): 工作站的设备、板位、资源和转运配置。
+        recipe (dict): 包含样品板和动作序列的流程模板。
+    Returns:
+        dict: 含样品板、步骤和原始模板副本的工作流。
+    """
     require(isinstance(recipe, dict), "流程必须是对象")
     require(
         not set(recipe)
@@ -193,6 +281,15 @@ def _compile(cell, recipe):
     assigned_duration = Counter()
 
     def process_candidates(op, plate, allowed_locations):
+        """
+        按动作能力、设备状态、板型及指定位置筛选处理板位。
+        Args:
+            op (dict): 待处理的流程动作定义。
+            plate (dict): 含样品板标识、类型和条码的定义。
+            allowed_locations (set): 本次允许使用的板位标识集合。
+        Returns:
+            list: 满足全部约束的候选板位配置。
+        """
         candidates = [
             slot
             for slot in locations.values()
@@ -219,6 +316,14 @@ def _compile(cell, recipe):
         repeated = 0
 
         def append_step(suffix, **fields):
+            """
+            为当前样品板构造步骤标识和前置依赖并追加到工作流。
+            Args:
+                suffix (str): 样品板标识之后的步骤编号。
+                **fields (dict): 设备、动作、位置和时间等步骤字段。
+            Returns:
+                None: 无返回值。
+            """
             nonlocal previous
             step = {
                 "id": f"{plate['id']}.{suffix}",
@@ -337,7 +442,14 @@ def _compile(cell, recipe):
 
 
 def preview_recipe(cell, recipe):
-    """Exercise the actual scheduler against isolated, fault-free simulated devices."""
+    """
+    使用隔离的临时表和无故障模拟设备预演实际调度过程。
+    Args:
+        cell (dict): 工作站的设备、板位、资源和转运配置。
+        recipe (dict): 包含样品板和动作序列的流程模板。
+    Returns:
+        dict: 编译后的工作流、模拟时间线和统计摘要。
+    """
     from ..persistence.database import preview_tables
     from ..execution.engine import Engine
     from ..devices.drivers import DeviceRouter, default_registry
@@ -355,9 +467,13 @@ def preview_recipe(cell, recipe):
             now = 0.0
             for _ in range(len(flow["steps"]) + 1):
                 engine.tick(now)
-                commands = engine.store.db.execute("SELECT * FROM commands WHERE scope_id=@scope_id ORDER BY started,step_id").fetchall()
+                commands = engine.store.db.execute(
+                    "SELECT * FROM commands WHERE scope_id=@scope_id ORDER BY started,step_id"
+                ).fetchall()
                 if (
-                    engine.store.db.execute("SELECT state FROM runs WHERE scope_id=@scope_id").fetchone()[0]
+                    engine.store.db.execute(
+                        "SELECT state FROM runs WHERE scope_id=@scope_id"
+                    ).fetchone()[0]
                     == "succeeded"
                 ):
                     flow = engine.workflow()

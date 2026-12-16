@@ -23,6 +23,13 @@ DEFAULT_DATA = DEFAULT_DATA_DIR
 
 
 def validate_origin(origin):
+    """
+    校验前端来源是否为不带路径的 HTTP 或 HTTPS 来源。
+    Args:
+        origin (str): 包含协议、主机和可选端口的来源地址。
+    Returns:
+        str: 通过校验的原始来源。
+    """
     parsed = urlsplit(origin)
     if (
         parsed.scheme not in ("http", "https")
@@ -44,12 +51,28 @@ class LocalHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
     def server_bind(self):
+        """
+        绑定本机监听端口，在 Windows 上启用独占地址模式。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
 
 def create_server(service, port=8765, frontend_origins=None):
+    """
+    创建仅监听本机的 API 服务器并注册控制令牌和实例标识。
+    Args:
+        service (PanelService): 处理查询与控制请求的后台服务。
+        port (int): 监听端口，传入 0 时由系统分配，默认为 8765。
+        frontend_origins (Iterable[str] 或 None): 允许访问的前端来源，未指定时使用默认列表，默认为 None。
+    Returns:
+        LocalHTTPServer: 已绑定端口、等待启动服务循环的服务器。
+    """
     allowed_origins = frozenset(
         validate_origin(o)
         for o in (
@@ -61,9 +84,25 @@ def create_server(service, port=8765, frontend_origins=None):
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
+            """
+            忽略 HTTP 处理器的默认访问日志。
+            Args:
+                *args (tuple): 日志格式字符串和待格式化的参数。
+            Returns:
+                None: 无返回值。
+            """
             pass
 
         def send(self, status, data, content_type="application/json; charset=utf-8"):
+            """
+            将响应体写入客户端，并为受信任的来源设置跨域响应头。
+            Args:
+                status (int): HTTP 状态码。
+                data (bytes 或 JSON 可序列化对象): 响应内容，字节串直接写出。
+                content_type (str): 响应的媒体类型和字符编码，默认为 'application/json; charset=utf-8'。
+            Returns:
+                None: 无返回值。
+            """
             body = (
                 data
                 if isinstance(data, bytes)
@@ -98,6 +137,13 @@ def create_server(service, port=8765, frontend_origins=None):
                 pass
 
         def valid_host(self):
+            """
+            检查 Host 请求头是否指向当前端口的本机地址。
+            Args:
+                无。
+            Returns:
+                bool: 主机为 localhost 或 127.0.0.1 且端口匹配时为 True。
+            """
             port = self.server.server_address[1]
             return self.headers.get("Host") in (
                 f"127.0.0.1:{port}",
@@ -105,6 +151,13 @@ def create_server(service, port=8765, frontend_origins=None):
             )
 
         def valid_origin(self):
+            """
+            检查请求来源是否允许访问本机服务。
+            Args:
+                无。
+            Returns:
+                bool: 来源缺省、与服务同源或位于允许列表时为 True。
+            """
             origin = self.headers.get("Origin")
             port = self.server.server_address[1]
             return (
@@ -114,6 +167,13 @@ def create_server(service, port=8765, frontend_origins=None):
             )
 
         def do_OPTIONS(self):
+            """
+            校验跨域预检请求的来源、路径、方法和请求头并发送响应。
+            Args:
+                无。
+            Returns:
+                None: 无返回值。
+            """
             if not self.valid_host() or not self.valid_origin():
                 return self.send(403, {"error": "Frontend origin is not allowed"})
             if not urlsplit(self.path).path.startswith("/api/v1/"):
@@ -136,6 +196,13 @@ def create_server(service, port=8765, frontend_origins=None):
             self.send(204, b"")
 
         def do_GET(self):
+            """
+            校验本机请求后查询工作站、流程、设备或运行记录并发送响应。
+            Args:
+                无。
+            Returns:
+                None: 无返回值。
+            """
             if not self.valid_host() or not self.valid_origin():
                 return self.send(
                     403, {"error": "Local host or frontend origin is invalid"}
@@ -154,14 +221,28 @@ def create_server(service, port=8765, frontend_origins=None):
                 if path == "/api/v1/state":
                     return self.send(200, service.call("state"))
                 queries = {
-                    "/api/v1/history": "history", "/api/v1/events": "events",
-                    "/api/v1/alarms/history": "alarm_history", "/api/v1/alarms/live": "live_alarms",
-                    "/api/v1/devices": "devices", "/api/v1/simulations": "simulations",
+                    "/api/v1/history": "history",
+                    "/api/v1/events": "events",
+                    "/api/v1/alarms/history": "alarm_history",
+                    "/api/v1/alarms/live": "live_alarms",
+                    "/api/v1/devices": "devices",
+                    "/api/v1/simulations": "simulations",
                     "/api/v1/recipes/draft": "draft",
                 }
                 if path in queries:
-                    params = dict(parse_qsl(urlsplit(self.path).query, max_num_fields=12))
-                    if set(params) - {"q", "state", "kind", "run_id", "start", "end", "limit", "offset"}:
+                    params = dict(
+                        parse_qsl(urlsplit(self.path).query, max_num_fields=12)
+                    )
+                    if set(params) - {
+                        "q",
+                        "state",
+                        "kind",
+                        "run_id",
+                        "start",
+                        "end",
+                        "limit",
+                        "offset",
+                    }:
                         raise ValueError("查询参数无效")
                     return self.send(200, service.call(queries[path], **params))
                 if path == "/api/v1/drivers":
@@ -171,8 +252,14 @@ def create_server(service, port=8765, frontend_origins=None):
                 if path == "/api/v1/recipes/catalog":
                     return self.send(200, service.call("recipe_catalog"))
                 parts = [unquote(part) for part in path.split("/") if part]
-                if len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "debug":
-                    return self.send(200, service.call("debug_device", device_id=parts[3]))
+                if (
+                    len(parts) == 5
+                    and parts[:3] == ["api", "v1", "devices"]
+                    and parts[4] == "debug"
+                ):
+                    return self.send(
+                        200, service.call("debug_device", device_id=parts[3])
+                    )
                 if len(parts) == 4 and parts[:3] == ["api", "v1", "devices"]:
                     return self.send(200, service.call("device", device_id=parts[3]))
                 self.send(404, {"error": "Not found"})
@@ -184,6 +271,13 @@ def create_server(service, port=8765, frontend_origins=None):
                 self.send(500, {"error": str(exc)})
 
         def do_POST(self):
+            """
+            验证来源、控制令牌和 JSON 请求体，分派写操作并发送响应。
+            Args:
+                无。
+            Returns:
+                None: 无返回值。
+            """
             if (
                 not self.valid_host()
                 or not self.valid_origin()
@@ -210,10 +304,24 @@ def create_server(service, port=8765, frontend_origins=None):
                 if not isinstance(payload, dict):
                     raise ValueError("Body must be a JSON object")
                 parts = [unquote(p) for p in urlsplit(self.path).path.split("/") if p]
-                if len(parts) == 5 and parts[:3] == ["api", "v1", "devices"] and parts[4] == "debug":
-                    if set(payload) != {"capability", "parameter_value", "input_data", "expected_revision"}:
+                if (
+                    len(parts) == 5
+                    and parts[:3] == ["api", "v1", "devices"]
+                    and parts[4] == "debug"
+                ):
+                    if set(payload) != {
+                        "capability",
+                        "parameter_value",
+                        "input_data",
+                        "expected_revision",
+                    }:
                         raise ValueError("设备调试请求字段无效")
-                    return self.send(200, service.call("debug_device", device_id=parts[3], submission=payload))
+                    return self.send(
+                        200,
+                        service.call(
+                            "debug_device", device_id=parts[3], submission=payload
+                        ),
+                    )
                 if parts == ["api", "v1", "recipes", "draft"]:
                     if set(payload) != {"actor", "operation", "data"}:
                         raise ValueError("草稿请求字段无效")
@@ -229,7 +337,9 @@ def create_server(service, port=8765, frontend_origins=None):
                         fields.add("recipe")
                     if set(payload) != fields:
                         raise ValueError("模拟流程请求字段无效")
-                    return self.send(200, service.call(action + "_simulation", **payload))
+                    return self.send(
+                        200, service.call(action + "_simulation", **payload)
+                    )
                 if parts == ["api", "v1", "runs"]:
                     if set(payload) - {
                         "actor",
@@ -276,13 +386,25 @@ def create_server(service, port=8765, frontend_origins=None):
                     if set(payload) != {"recipe"}:
                         raise ValueError("Preview requires only recipe")
                     return self.send(200, service.call("preview_recipe", **payload))
-                if parts[:3] == ["api", "v1", "recipes"] and len(parts) == 4 and parts[3] in ("validate-action", "save-action"):
+                if (
+                    parts[:3] == ["api", "v1", "recipes"]
+                    and len(parts) == 4
+                    and parts[3] in ("validate-action", "save-action")
+                ):
                     if set(payload) != {"step"}:
                         raise ValueError("请提交一个自定义动作")
-                    action = "save_custom_action" if parts[3] == "save-action" else "validate_custom_action"
+                    action = (
+                        "save_custom_action"
+                        if parts[3] == "save-action"
+                        else "validate_custom_action"
+                    )
                     return self.send(200, service.call(action, **payload))
                 if parts == ["api", "v1", "recipes"]:
-                    if set(payload) - {"operation"} != {"recipe", "actor", "expected_version"}:
+                    if set(payload) - {"operation"} != {
+                        "recipe",
+                        "actor",
+                        "expected_version",
+                    }:
                         raise ValueError(
                             "Save requires recipe, actor and expected_version"
                         )
@@ -301,10 +423,16 @@ def create_server(service, port=8765, frontend_origins=None):
                             "Missing or unsupported template management fields"
                         )
                     return self.send(200, service.call(f"{action}_recipe", **payload))
-                if parts[:3] == ["api", "v1", "runs"] and len(parts) == 5 and parts[4] == "terminate":
+                if (
+                    parts[:3] == ["api", "v1", "runs"]
+                    and len(parts) == 5
+                    and parts[4] == "terminate"
+                ):
                     if set(payload) != {"actor"}:
                         raise ValueError("Termination requires only the operator name")
-                    return self.send(200, service.call("terminate", run_id=parts[3], **payload))
+                    return self.send(
+                        200, service.call("terminate", run_id=parts[3], **payload)
+                    )
                 if type(payload.get("expected_version")) is not int:
                     raise ValueError("expected_version is required")
                 if (
@@ -364,12 +492,22 @@ def create_server(service, port=8765, frontend_origins=None):
 
 
 def matches_running_backend(database, options):
+    """
+    对照数据库中的监听记录和本机接口返回的实例标识，判断能否复用服务。
+    Args:
+        database (str 或 Path): 控制台数据库的逻辑路径。
+        options (dict): 包含端口和配置来源的启动选项。
+    Returns:
+        bool: 启动选项与运行实例均匹配时为 True，无法核实时为 False。
+    """
     port = options["port"]
     if not 0 < port <= 65535:
         return False
     try:
         with closing(Database(database)) as db:
-            row = db.execute("SELECT value FROM meta WHERE scope_id=@scope_id AND name='http_listener'").fetchone()
+            row = db.execute(
+                "SELECT value FROM meta WHERE scope_id=@scope_id AND name='http_listener'"
+            ).fetchone()
         listener = json.loads(row[0]) if row else {}
         if not isinstance(listener, dict) or any(
             listener.get(key) != value for key, value in options.items()
@@ -392,13 +530,26 @@ def matches_running_backend(database, options):
 
 
 def main():
+    """
+    解析启动参数，复用匹配的服务或启动本机 API，并在退出时释放资源。
+    Args:
+        无。
+    Returns:
+        None: 无返回值。
+    """
     import argparse
 
     parser = argparse.ArgumentParser(description="Local laboratory simulation JSON API")
-    parser.add_argument("--init-db", action="store_true", help="检查 MySQL 连接并建表，不创建工作站或启动服务")
+    parser.add_argument(
+        "--init-db",
+        action="store_true",
+        help="检查 MySQL 连接并建表，不创建工作站或启动服务",
+    )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data", default=str(DEFAULT_DATA))
-    parser.add_argument("--simulations", help="Directory of simulation recipe JSON files")
+    parser.add_argument(
+        "--simulations", help="Directory of simulation recipe JSON files"
+    )
     parser.add_argument(
         "--workcell", help="Path to an extended simulation workcell JSON file"
     )
@@ -421,9 +572,13 @@ def main():
                 version = db.execute("SELECT VERSION()").fetchone()[0]
                 count = db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
         except (MySQLError, OSError, ValueError, TypeError) as exc:
-            parser.error(f"MySQL 初始化失败，请检查 .runtime/mysql.json、目标数据库和权限。{exc}")
-        print(f"MySQL {version} 连接成功，{settings['host']}:{settings['port']}/{settings['database']}，"
-              f"已检查 {len(definitions())} 张表，已有 {count} 个批次。")
+            parser.error(
+                f"MySQL 初始化失败，请检查 .runtime/mysql.json、目标数据库和权限。{exc}"
+            )
+        print(
+            f"MySQL {version} 连接成功，{settings['host']}:{settings['port']}/{settings['database']}，"
+            f"已检查 {len(definitions())} 张表，已有 {count} 个批次。"
+        )
         return
     try:
         origins = sorted(
@@ -440,7 +595,9 @@ def main():
         parser.error(str(exc))
     options = {
         "port": args.port,
-        "simulations": str(Path(args.simulations).resolve()) if args.simulations else None,
+        "simulations": (
+            str(Path(args.simulations).resolve()) if args.simulations else None
+        ),
         "workcell": (
             str(Path(args.workcell).resolve()) if args.workcell is not None else None
         ),
@@ -450,7 +607,11 @@ def main():
     server = None
     try:
         try:
-            service = PanelService(args.data, workcell_path=args.workcell, simulations_path=args.simulations)
+            service = PanelService(
+                args.data,
+                workcell_path=args.workcell,
+                simulations_path=args.simulations,
+            )
         except DatabaseInUseError as exc:
             if matches_running_backend(exc.path, options):
                 print(
@@ -464,7 +625,9 @@ def main():
                 "独立实例需要同时使用不同的 --data 和 --port。"
             )
         except MySQLError as exc:
-            parser.error(f"后端未启动，请检查 .runtime/mysql.json、MySQL 连接和建表权限。{exc}")
+            parser.error(
+                f"后端未启动，请检查 .runtime/mysql.json、MySQL 连接和建表权限。{exc}"
+            )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             parser.error(f"后端未启动：工作站配置或运行数据无法加载：{exc}")
         try:

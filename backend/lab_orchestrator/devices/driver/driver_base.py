@@ -19,6 +19,13 @@ class CommonStatus(str, Enum):
 
 
 def finite_time(value):
+    """
+    判断输入能否作为有限且非负的模拟时间。
+    Args:
+        value (object): 待检查的时间值。
+    Returns:
+        bool: 输入是非负有限整数或浮点数时为 True，布尔值除外。
+    """
     try:
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
     except OverflowError:
@@ -37,6 +44,14 @@ class DriverBase:
     simulation_only = True
 
     def __init__(self, config, refresh_data_cb=None):
+        """
+        复制设备配置，注册自定义动作并初始化状态和调试记录。
+        Args:
+            config (dict): 含设备标识、类型和能力列表的配置。
+            refresh_data_cb (Callable 或 None): 接收设备名称和新状态的回调，默认为 None。
+        Returns:
+            None: 无返回值。
+        """
         self.config = copy.deepcopy(config)
         self.actions = dict(type(self).actions)
         for action in self.config.get("custom_actions", []):
@@ -53,15 +68,38 @@ class DriverBase:
         self._simulation_data = deque(maxlen=100)
 
     def simulate_custom_action(self, params):
+        """
+        模拟用户定义的设备动作。
+        Args:
+            params (dict): 含动作参数 step.parameters 和输入数据 input_data 的模拟任务。
+        Returns:
+            dict: 动作能力标识、完成标志和所用方法标识。
+        """
         step = params["step"]
-        return {"operation": step["capability"], "data": {"completed": True,
-                "method_id": step["parameters"]["method_id"]}}
+        return {
+            "operation": step["capability"],
+            "data": {"completed": True, "method_id": step["parameters"]["method_id"]},
+        }
 
     def _check_name(self, device_name):
+        """
+        核对请求中的设备名称与当前实例标识，不匹配时抛出异常。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            None: 无返回值。
+        """
         if device_name != self.device_name:
             raise ValueError("Device name does not match this driver instance")
 
     def init_driver(self, device_name):
+        """
+        初始化未关闭的设备并将状态更新为空闲。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            bool: 初始化成功时返回 True。
+        """
         self._check_name(device_name)
         if self._closed:
             raise RuntimeError("Device is closed")
@@ -70,6 +108,14 @@ class DriverBase:
         return True
 
     def update_status(self, device_name, status):
+        """
+        更新设备状态，状态变化时通知观察者并记录通知异常。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+            status (CommonStatus 或 str): 新设备状态枚举或对应字符串。
+        Returns:
+            None: 无返回值。
+        """
         self._check_name(device_name)
         status = CommonStatus(status)
         if self.status == status:
@@ -83,10 +129,24 @@ class DriverBase:
                 self._notification_error = f"{type(exc).__name__}: {exc}"
 
     def update_status_hook(self, device_name):
+        """
+        核对设备名称并读取当前状态。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            CommonStatus: 当前驱动实例的状态枚举。
+        """
         self._check_name(device_name)
         return self.status
 
     def validate_task(self, params):
+        """
+        校验设备是否就绪、步骤能力、命令标识、模拟时间和 JSON 输入。
+        Args:
+            params (dict): 含命令标识、设备名称、步骤、虚拟时间和可选输入数据的任务。
+        Returns:
+            None: 无返回值。
+        """
         self._check_name(params.get("device_name"))
         if self._closed or not self._initialized:
             raise RuntimeError("Device is closed or not initialized")
@@ -116,6 +176,14 @@ class DriverBase:
         self._data_snapshot(params.get("input_data", step.get("input_data", {})))
 
     def do_task(self, params, complete_cb):
+        """
+        执行设备动作，记录输入输出快照并通过回调报告预计完成时间和结果。
+        Args:
+            params (dict): 含命令标识、设备名称、步骤、虚拟时间和可选输入数据的任务。
+            complete_cb (Callable): 接收状态、结束时间和动作结果的完成回调。
+        Returns:
+            None: 无返回值。
+        """
         params = copy.deepcopy(params)
         self.validate_task(params)
         if not callable(complete_cb):
@@ -167,7 +235,13 @@ class DriverBase:
 
     @staticmethod
     def _data_snapshot(data):
-        """Debug payloads must be JSON objects, suitable for persisted results."""
+        """
+        通过 JSON 序列化检查并复制调试数据。
+        Args:
+            data (dict): 待验证的参数、输入数据或动作结果。
+        Returns:
+            dict: 可持久化且与原始输入分离的 JSON 对象。
+        """
         if not isinstance(data, dict):
             raise ValueError("Simulation data must be a JSON object")
         try:
@@ -184,11 +258,12 @@ class DriverBase:
             raise ValueError("Simulation data must be finite, UTF-8 JSON") from exc
 
     def simulate_task(self, params):
-        """Run this device's synchronous simulation and return scheduled evidence.
-
-        Uses the same do_task/action/simulate_* chain as the scheduler. It does
-        not write a command ledger or advance virtual time. Use DriverAdapter
-        for durable execution; use this method for isolated data-flow debugging.
+        """
+        同步调用设备动作获取模拟凭据，不写入命令账本或推进虚拟时间。
+        Args:
+            params (dict): 含命令标识、设备名称、步骤、虚拟时间和可选输入数据的任务。
+        Returns:
+            dict: 包含预计结束时间、执行状态和动作结果的独立副本。
         """
         completions = []
         self.do_task(params, completions.append)
@@ -197,7 +272,13 @@ class DriverBase:
         return copy.deepcopy(completions[0])
 
     def get_simulation_data(self, command_id=None):
-        """Return detached recent debug traces (at most 100 per instance)."""
+        """
+        复制最近的模拟调试记录，按命令查询时优先取最新一条。
+        Args:
+            command_id (str 或 None): 要查找的命令标识，省略时查询全部记录，默认为 None。
+        Returns:
+            list、dict 或 None: 全部记录（最多 100 条）、指定命令的最新记录或未命中时的 None。
+        """
         if command_id is None:
             return copy.deepcopy(list(self._simulation_data))
         return next(
@@ -210,22 +291,56 @@ class DriverBase:
         )
 
     def clear_simulation_data(self):
-        """Clear only the in-memory debug traces, never execution ledgers."""
+        """
+        仅清空当前设备内存中的调试记录，保留持久化执行账本。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         self._simulation_data.clear()
 
     def pause_task(self, device_name) -> bool:
+        """
+        核对设备名称并报告模拟驱动的暂停能力。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            bool: 固定返回 False，表示不支持暂停动作。
+        """
         self._check_name(device_name)
         return False
 
     def stop_task(self, device_name) -> bool:
+        """
+        核对设备名称并报告模拟驱动的停止能力。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            bool: 固定返回 False，表示不支持停止动作。
+        """
         self._check_name(device_name)
         return False
 
     def continue_task(self, device_name) -> bool:
+        """
+        核对设备名称并报告模拟驱动的继续执行能力。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            bool: 固定返回 False，表示不支持继续已暂停的动作。
+        """
         self._check_name(device_name)
         return False
 
     def sync_data(self, device_name):
+        """
+        读取设备状态、观察者通知错误和最新模拟记录。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            dict: 包含设备名称、状态和最近一次模拟数据副本的快照。
+        """
         self._check_name(device_name)
         return {
             "device_name": self.device_name,
@@ -239,10 +354,24 @@ class DriverBase:
         }
 
     def reset_alarm(self, device_name):
+        """
+        核对设备名称并报告模拟驱动的报警复位能力。
+        Args:
+            device_name (str): 必须与当前实例匹配的设备标识。
+        Returns:
+            bool: 固定返回 False，表示不支持报警复位。
+        """
         self._check_name(device_name)
         return False
 
     def close(self):
+        """
+        关闭设备实例，重复调用时保持关闭状态。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         if not self._closed:
             self._closed = True
             self.update_status(self.device_name, CommonStatus.offline)

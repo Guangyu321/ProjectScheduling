@@ -13,7 +13,13 @@ from ..devices.driver.registry import create_device
 
 
 def run_dataflow_debug(input_data=None):
-    """Pass each simulated output payload explicitly to the next device."""
+    """
+    将扫码、移液和荧光检测的模拟输出依次传给下一台设备。
+    Args:
+        input_data (dict 或 None): 首台设备的输入，缺省时使用示例样品和读数，默认为 None。
+    Returns:
+        dict: 初始输入、最终输出和各设备的调试记录。
+    """
     data = copy.deepcopy(
         input_data
         if input_data is not None
@@ -70,6 +76,13 @@ def run_dataflow_debug(input_data=None):
 
 
 def main():
+    """
+    运行三台模拟设备的数据传递示例并打印调试结果。
+    Args:
+        无。
+    Returns:
+        None: 无返回值。
+    """
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)

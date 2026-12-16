@@ -3,12 +3,18 @@
 from ..workflows.recipes import FINAL_LOCATION, NEXT_DEVICE, TRANSPORT_CAPABILITY
 from ..workflows.validation import plate_capacity, resources_for, step_devices
 
-
 SATISFIED_STEP_STATES = ("succeeded", "continued", "skipped")
 
 
 class Scheduler:
     def __init__(self, workcell):
+        """
+        按工作站配置建立设备、板位、容量、可达范围和资源索引。
+        Args:
+            workcell (dict): 工作站的设备、板位、资源和转运配置。
+        Returns:
+            None: 无返回值。
+        """
         self.workcell = workcell
         self.devices = {device["id"]: device for device in workcell["devices"]}
         self.locations = {
@@ -29,7 +35,14 @@ class Scheduler:
 
     @staticmethod
     def pending_steps(definitions, states):
-        """Preserve the order supplied by the execution store."""
+        """
+        按传入顺序逐个列出待执行步骤及其尚未满足的依赖。
+        Args:
+            definitions (Iterable[dict]): 按检查顺序提供的待执行步骤定义。
+            states (dict): 步骤标识到当前状态的映射。
+        Returns:
+            Iterator[tuple]: 每次产生步骤定义和未满足的前置步骤标识列表。
+        """
         for step in definitions:
             waiting = [
                 dependency
@@ -39,9 +52,24 @@ class Scheduler:
             yield step, waiting
 
     def requirements(self, step):
+        """
+        计算派发步骤前需一次性预留的资源。
+        Args:
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+        Returns:
+            list: 排序后的资源标识。
+        """
         return resources_for(self.workcell, step)
 
     def has_capacity(self, location, positions):
+        """
+        按现有样品板位置检查指定板位的容量。
+        Args:
+            location (str): 目标板位标识。
+            positions (Iterable[str]): 已占用的板位标识，每块样品板对应一项。
+        Returns:
+            bool: 板位容量不限或当前占用数小于上限时为 True。
+        """
         capacity = self.plate_capacities[location]
         return (
             capacity is None
@@ -49,6 +77,13 @@ class Scheduler:
         )
 
     def automatic_routes(self, workflow):
+        """
+        为并行流程中未绑定设备的处理步骤查找可替换的转运路线。
+        Args:
+            workflow (dict 或 None): 包含模板、样品板和步骤的工作流。
+        Returns:
+            dict: 由入站步骤标识索引的处理步骤、出站步骤和候选板位，无可选路线时为空。
+        """
         recipe = (workflow or {}).get("recipe")
         if (
             not isinstance(recipe, dict)
@@ -125,6 +160,17 @@ class Scheduler:
         return routes
 
     def choose_route(self, step, route, held, positions, certainty):
+        """
+        检查原路线，在设备、资源或目标板位冲突时尝试其他可用板位。
+        Args:
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            route (tuple 或 None): 处理步骤标识、出站步骤标识及候选板位，无备选路线时为空。
+            held (set): 已被锁定的资源标识集合。
+            positions (dict): 样品板标识到所在板位的映射。
+            certainty (dict): 各样品板的位置确认状态。
+        Returns:
+            tuple: 选中的步骤、所需资源、冲突原因和等待对象列表。
+        """
         required = self.requirements(step)
         reason, waiting = self.reservation_conflict(
             step, required, held, positions, certainty
@@ -143,7 +189,17 @@ class Scheduler:
         return step, required, reason, waiting
 
     def reservation_conflict(self, step, required, held, positions, certainty):
-        """Return the first blocking condition and its IDs, or (None, [])."""
+        """
+        按检查顺序查找第一个阻止资源预留的条件。
+        Args:
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            required (list): 当前步骤需要预留的资源标识。
+            held (set): 已被锁定的资源标识集合。
+            positions (dict): 样品板标识到所在板位的映射。
+            certainty (dict): 各样品板的位置确认状态。
+        Returns:
+            tuple: 冲突原因和相关标识列表，无冲突时为 (None, [])。
+        """
         transport = step["kind"] == "transport"
         source = step["source"] if transport else step["location"]
         owners = step_devices(step, self.locations)
@@ -187,6 +243,19 @@ class Scheduler:
     def inspect(
         self, definitions, states, *, run_state, locks, positions, certainty, routes
     ):
+        """
+        分析各步骤的可派发状态，保留未满足的依赖和资源等待信息。
+        Args:
+            definitions (Iterable[dict]): 按检查顺序提供的待执行步骤定义。
+            states (dict): 步骤标识到当前状态的映射。
+            run_state (str): 批次当前运行状态。
+            locks (list): 当前已持有的资源锁记录。
+            positions (dict): 样品板标识到所在板位的映射。
+            certainty (dict): 各样品板的位置确认状态。
+            routes (dict): 按入站步骤标识索引的备选路线。
+        Returns:
+            list: 含步骤标识、状态、等待原因和等待对象的记录列表。
+        """
         held = {lock["resource"] for lock in locks}
         entries = {
             step_id: {

@@ -23,7 +23,15 @@ LABELS = {
 
 
 def write_timeline(report, workflow, path):
-    """Render recorded command intervals, retaining unknown intervals visibly."""
+    """
+    将命令执行区间绘制成 HTML 时间线，标出结果未知的区间。
+    Args:
+        report (dict): 含命令记录的批次快照。
+        workflow (dict): 包含样品板、执行步骤和依赖关系的工作流。
+        path (Path): 要写入的 HTML 文件路径。
+    Returns:
+        None: 无返回值。
+    """
     steps = {s["id"]: s for s in workflow["steps"]}
     devices = list(LABELS)
     height = 80 + len(devices) * 55
@@ -93,13 +101,13 @@ small{color:#687b8c}.legend span{display:inline-block;margin-right:24px}a{color:
 
 
 def run_demo(output_dir, faults=None):
-    """Run the two-plate example and save JSON and HTML reports with MySQL ledgers.
-
+    """
+    运行双板模拟，将执行记录存入 MySQL 并生成 JSON 报告和 HTML 时间线。
     Args:
-        output_dir: New directory; existing paths are rejected to preserve runs.
-        faults: Optional step-id mapping to 'lost_ack' or 'unknown'.
+        output_dir (str 或 Path): 报告输出目录，必须是尚不存在的新路径。
+        faults (dict 或 None): 步骤标识到 lost_ack 或 unknown 的映射，省略时不注入故障，默认为 None。
     Returns:
-        Serializable final snapshot (succeeded or blocked).
+        dict: 模拟完成或阻塞时可序列化的批次快照。
     """
     cell = json.loads((EXAMPLES_DIR / "workcell.json").read_text(encoding="utf-8"))
     flow = json.loads((EXAMPLES_DIR / "workflow.json").read_text(encoding="utf-8"))
@@ -123,6 +131,13 @@ def run_demo(output_dir, faults=None):
 
 
 def main():
+    """
+    解析命令行参数，运行双板示例并输出运行结果。
+    Args:
+        无。
+    Returns:
+        None: 无返回值。
+    """
     import argparse
 
     parser = argparse.ArgumentParser(

@@ -19,6 +19,15 @@ class Engine(Controls):
     """
 
     def __init__(self, workcell, db_path, simulator):
+        """
+        创建调度器并打开独立的控制器账本，核对工作站配置后恢复虚拟时间。
+        Args:
+            workcell (dict): 工作站的设备、板位、资源和转运配置。
+            db_path (str 或 Path): 控制器逻辑路径，需与设备账本分开。
+            simulator (Simulator 或 DeviceRouter): 接收命令并提供查询结果的模拟执行端。
+        Returns:
+            None: 无返回值。
+        """
         if Path(db_path).resolve() == getattr(simulator, "path", None):
             raise ValueError("Device ledger and controller database must be separate")
         self.cell = copy.deepcopy(workcell)
@@ -38,7 +47,14 @@ class Engine(Controls):
             raise
 
     def submit(self, workflow, key):
-        """Validate and durably create a batch; a repeated key returns its identity."""
+        """
+        校验并持久化批次，相同提交键和内容复用原批次。
+        Args:
+            workflow (dict): 包含样品板、执行步骤和依赖关系的工作流。
+            key (str): 用于识别重复提交的幂等键。
+        Returns:
+            str: 新建或已有的批次运行标识。
+        """
         validate(self.cell, workflow)
         if not isinstance(key, str) or not key.strip():
             raise ValueError("A non-empty idempotency key is required")
@@ -82,15 +98,31 @@ class Engine(Controls):
         return run_id
 
     def _block(self, command, step, reason):
+        """
+        将无法确认的命令和步骤标记为阻塞，记录报警并保留资源锁。
+        Args:
+            command (Row): 从账本读取的命令记录。
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            reason (str): 命令无法完成确认的原因。
+        Returns:
+            None: 无返回值。
+        """
         with self.store.transaction() as db:
             prior = db.execute(
-                "SELECT state FROM commands WHERE scope_id=@scope_id AND id=%s", (command["id"],)
+                "SELECT state FROM commands WHERE scope_id=@scope_id AND id=%s",
+                (command["id"],),
             ).fetchone()[0]
             db.execute(
-                "UPDATE commands SET state=%s WHERE scope_id=@scope_id AND id=%s", ("blocked", command["id"])
+                "UPDATE commands SET state=%s WHERE scope_id=@scope_id AND id=%s",
+                ("blocked", command["id"]),
             )
-            db.execute("UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("blocked", step["id"]))
-            db.execute("UPDATE runs SET state=%s WHERE scope_id=@scope_id", ("blocked",))
+            db.execute(
+                "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s",
+                ("blocked", step["id"]),
+            )
+            db.execute(
+                "UPDATE runs SET state=%s WHERE scope_id=@scope_id", ("blocked",)
+            )
             if self.store.meta("control_intent") != "cancel":
                 self.store.set_meta("control_intent", "pause")
             db.execute(
@@ -115,6 +147,15 @@ class Engine(Controls):
                 )
 
     def _complete(self, command, step, evidence):
+        """
+        校验完成时间、样品板及动作结果，凭据无效时阻塞步骤。
+        Args:
+            command (Row): 从账本读取的命令记录。
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            evidence (dict): 包含结束时间和动作结果的完成凭据。
+        Returns:
+            None: 无返回值。
+        """
         result = evidence.get("result", {})
         if not isinstance(result, dict):
             self._block(command, step, "Invalid completion evidence")
@@ -142,12 +183,22 @@ class Engine(Controls):
 
     def _apply_completion(self, command, step, evidence):
         # Caller holds the transaction, including operator evidence when manual.
+        """
+        在事务中写入完成结果，核对转运位置并释放已完成命令的资源。
+        Args:
+            command (Row): 从账本读取的命令记录。
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            evidence (dict): 包含结束时间和动作结果的完成凭据。
+        Returns:
+            None: 无返回值。
+        """
         db = self.store.db
         ended = evidence["ended"]
         result = evidence["result"]
         if step["kind"] == "transport":
             plate = db.execute(
-                "SELECT location FROM plates WHERE scope_id=@scope_id AND id=%s", (step["plate_id"],)
+                "SELECT location FROM plates WHERE scope_id=@scope_id AND id=%s",
+                (step["plate_id"],),
             ).fetchone()
             if plate["location"] != step["source"] or not self._position_has_capacity(
                 db, step["target"], step["plate_id"]
@@ -160,10 +211,17 @@ class Engine(Controls):
             "UPDATE commands SET state=%s,ended=%s,result=%s WHERE scope_id=@scope_id AND id=%s",
             ("succeeded", ended, encode(result), command["id"]),
         )
-        db.execute("UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("succeeded", step["id"]))
-        db.execute("DELETE FROM locks WHERE scope_id=@scope_id AND command_id=%s", (command["id"],))
         db.execute(
-            "UPDATE alarms SET state=%s WHERE scope_id=@scope_id AND command_id=%s", ("resolved", command["id"])
+            "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s",
+            ("succeeded", step["id"]),
+        )
+        db.execute(
+            "DELETE FROM locks WHERE scope_id=@scope_id AND command_id=%s",
+            (command["id"],),
+        )
+        db.execute(
+            "UPDATE alarms SET state=%s WHERE scope_id=@scope_id AND command_id=%s",
+            ("resolved", command["id"]),
         )
         self.store.event(
             self.now,
@@ -173,7 +231,8 @@ class Engine(Controls):
         )
 
         case = db.execute(
-            "SELECT state FROM recovery_cases WHERE scope_id=@scope_id AND command_id=%s", (command["id"],)
+            "SELECT state FROM recovery_cases WHERE scope_id=@scope_id AND command_id=%s",
+            (command["id"],),
         ).fetchone()
         if case and case["state"] == "open" and not result.get("manual_observation"):
             self.store.event(self.now, "recovery_device_verified", command["id"])
@@ -183,6 +242,15 @@ class Engine(Controls):
         )
 
     def _position_has_capacity(self, db, location, plate_id):
+        """
+        排除当前样品板后检查目标板位是否还有容量。
+        Args:
+            db (Database): 当前事务使用的数据库连接。
+            location (str): 目标板位标识。
+            plate_id (str): 样品板唯一标识。
+        Returns:
+            bool: 目标板位未满或容量不限时为 True。
+        """
         others = db.execute(
             "SELECT location FROM plates WHERE scope_id=@scope_id AND location=%s AND id!=%s",
             (location, plate_id),
@@ -192,6 +260,13 @@ class Engine(Controls):
         )
 
     def _poll(self):
+        """
+        轮询已发出的命令，按设备反馈确认完成或处理不确定状态。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         db = self.store.db
         commands = db.execute(
             "SELECT * FROM commands WHERE scope_id=@scope_id AND state NOT IN ('succeeded','not_started','cancelled') ORDER BY started,id"
@@ -199,7 +274,8 @@ class Engine(Controls):
         for command in commands:
             step = json.loads(
                 db.execute(
-                    "SELECT body FROM steps WHERE scope_id=@scope_id AND id=%s", (command["step_id"],)
+                    "SELECT body FROM steps WHERE scope_id=@scope_id AND id=%s",
+                    (command["step_id"],),
                 ).fetchone()[0]
             )
             try:
@@ -222,7 +298,8 @@ class Engine(Controls):
                         ("running", command["id"]),
                     )
                     db.execute(
-                        "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("running", step["id"])
+                        "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s",
+                        ("running", step["id"]),
                     )
                     db.execute(
                         "UPDATE alarms SET state=%s WHERE scope_id=@scope_id AND command_id=%s",
@@ -252,13 +329,22 @@ class Engine(Controls):
         self._refresh_run()
 
     def _refresh_run(self):
+        """
+        根据步骤状态和控制意图更新批次状态并记录状态变化。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         db = self.store.db
         run = db.execute("SELECT * FROM runs WHERE scope_id=@scope_id").fetchone()
         if not run:
             return
         if run["state"] in TERMINAL_RUN_STATES:
             return
-        states = [r[0] for r in db.execute("SELECT state FROM steps WHERE scope_id=@scope_id")]
+        states = [
+            r[0] for r in db.execute("SELECT state FROM steps WHERE scope_id=@scope_id")
+        ]
         intent = self.store.meta("control_intent", "run")
         active = any(s in ("dispatching", "running", "reconciling") for s in states)
         if "blocked" in states:
@@ -275,10 +361,21 @@ class Engine(Controls):
             state = "running"
         if state != run["state"]:
             with self.store.transaction():
-                db.execute("UPDATE runs SET state=%s WHERE scope_id=@scope_id", (state,))
+                db.execute(
+                    "UPDATE runs SET state=%s WHERE scope_id=@scope_id", (state,)
+                )
                 self.store.event(self.now, "run_" + state, run["id"])
 
     def _bind_route(self, db, step, route):
+        """
+        将选中的转运目标同步到入站、处理和出站步骤及工作流定义。
+        Args:
+            db (Database): 当前事务使用的数据库连接。
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            route (tuple 或 None): 处理步骤标识、出站步骤标识及候选板位，无备选路线时为空。
+        Returns:
+            None: 无返回值。
+        """
         process_id, departure_id, _ = route
         location = step["target"]
         device_id = self.scheduler.locations[location]["device_id"]
@@ -295,7 +392,9 @@ class Engine(Controls):
                     "UPDATE steps SET body=%s WHERE scope_id=@scope_id AND id=%s",
                     (encode(definition), definition["id"]),
                 )
-        db.execute("UPDATE runs SET body=%s WHERE scope_id=@scope_id", (encode(workflow),))
+        db.execute(
+            "UPDATE runs SET body=%s WHERE scope_id=@scope_id", (encode(workflow),)
+        )
         self.store.event(
             self.now,
             "auto_device_assigned",
@@ -304,8 +403,21 @@ class Engine(Controls):
         )
 
     def _reserve(self, step, route):
+        """
+        在事务中选择路线、锁定资源并登记命令。
+        Args:
+            step (dict): 包含设备、样品板和动作参数的步骤定义。
+            route (tuple 或 None): 处理步骤标识、出站步骤标识及候选板位，无备选路线时为空。
+        Returns:
+            tuple 或 None: 命令标识和实际选中的步骤，存在冲突时返回 None。
+        """
         with self.store.transaction() as db:
-            held = {row["resource"] for row in db.execute("SELECT resource FROM locks WHERE scope_id=@scope_id")}
+            held = {
+                row["resource"]
+                for row in db.execute(
+                    "SELECT resource FROM locks WHERE scope_id=@scope_id"
+                )
+            }
             plates = db.execute(
                 "SELECT * FROM plates WHERE scope_id=@scope_id ORDER BY position_order,id"
             ).fetchall()
@@ -338,10 +450,12 @@ class Engine(Controls):
                 ),
             )
             db.executemany(
-                "INSERT INTO locks VALUES(@scope_id,%s,%s)", [(r, command_id) for r in required]
+                "INSERT INTO locks VALUES(@scope_id,%s,%s)",
+                [(r, command_id) for r in required],
             )
             db.execute(
-                "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("dispatching", step["id"])
+                "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s",
+                ("dispatching", step["id"]),
             )
             if step["kind"] == "transport":
                 db.execute(
@@ -357,7 +471,13 @@ class Engine(Controls):
         return command_id, step
 
     def tick(self, now):
-        """Advance virtual time, reconcile in-flight work, then dispatch ready steps."""
+        """
+        将虚拟时间推进到指定时刻，核实在途命令后派发就绪步骤。
+        Args:
+            now (float): 目标虚拟时间，单位为秒，必须有限且不早于当前时刻。
+        Returns:
+            None: 无返回值。
+        """
         if type(now) not in (int, float) or not math.isfinite(now) or now < self.now:
             raise ValueError("Virtual time must be finite and monotonic")
         self.now = float(now)
@@ -367,7 +487,9 @@ class Engine(Controls):
         db = self.store.db
         if self.run_state() != "running":
             return
-        rows = db.execute("SELECT * FROM steps WHERE scope_id=@scope_id ORDER BY id").fetchall()
+        rows = db.execute(
+            "SELECT * FROM steps WHERE scope_id=@scope_id ORDER BY id"
+        ).fetchall()
         states = {row["id"]: row["state"] for row in rows}
         definitions = (
             json.loads(row["body"]) for row in rows if row["state"] == "pending"
@@ -399,7 +521,12 @@ class Engine(Controls):
                         {"command_id": command_id, "reason": str(exc)},
                     )
                 self._poll()
-                if db.execute("SELECT state FROM runs WHERE scope_id=@scope_id").fetchone()[0] == "blocked":
+                if (
+                    db.execute(
+                        "SELECT state FROM runs WHERE scope_id=@scope_id"
+                    ).fetchone()[0]
+                    == "blocked"
+                ):
                     break
             else:
                 with self.store.transaction():
@@ -408,7 +535,8 @@ class Engine(Controls):
                         ("running", command_id),
                     )
                     db.execute(
-                        "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s", ("running", step["id"])
+                        "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s",
+                        ("running", step["id"]),
                     )
                     self.store.event(
                         self.now,
@@ -418,20 +546,52 @@ class Engine(Controls):
                     )
 
     def recover(self):
-        """Query existing command identities; never redispatch uncertain actions."""
+        """
+        按已有命令标识查询设备以恢复状态，避免重复派发结果未知的动作。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         with self.store.transaction():
             self.store.event(self.now, "recovery_started", "station")
         self._poll()
 
     def run_state(self):
-        run = self.store.db.execute("SELECT state FROM runs WHERE scope_id=@scope_id").fetchone()
+        """
+        读取当前批次的运行状态。
+        Args:
+            无。
+        Returns:
+            str: 批次状态，尚未提交时为 empty。
+        """
+        run = self.store.db.execute(
+            "SELECT state FROM runs WHERE scope_id=@scope_id"
+        ).fetchone()
         return run["state"] if run else "empty"
 
     def workflow(self):
-        run = self.store.db.execute("SELECT body FROM runs WHERE scope_id=@scope_id").fetchone()
+        """
+        读取并解码当前批次保存的工作流。
+        Args:
+            无。
+        Returns:
+            dict 或 None: 工作流定义，没有批次时返回 None。
+        """
+        run = self.store.db.execute(
+            "SELECT body FROM runs WHERE scope_id=@scope_id"
+        ).fetchone()
         return json.loads(run["body"]) if run else None
 
     def inspect_schedule(self, snapshot, *, service_error=None):
+        """
+        依据快照分析各步骤的就绪状态和等待原因。
+        Args:
+            snapshot (dict): 包含步骤、资源锁和板位信息的批次快照。
+            service_error (str 或 None): 服务错误信息，存在错误时阻止运行中批次显示为可派发，默认为 None。
+        Returns:
+            list: 每个步骤的调度状态、阻塞原因和等待对象。
+        """
         states = {step["id"]: step["state"] for step in snapshot["steps"]}
         rows = self.store.db.execute(
             "SELECT body FROM steps WHERE scope_id=@scope_id AND state='pending' ORDER BY id"
@@ -453,10 +613,18 @@ class Engine(Controls):
         )
 
     def run_until_complete(self, max_ticks=10000):
-        """Run bounded one-second simulation ticks; return on success or blocking."""
+        """
+        按一秒间隔推进模拟，达到步数上限仍未结束时抛出超时异常。
+        Args:
+            max_ticks (int): 允许执行的最大时钟步数，必须为正整数，默认为 10000。
+        Returns:
+            dict: 批次结束、暂停或阻塞时的状态快照。
+        """
         if type(max_ticks) is not int or max_ticks <= 0:
             raise ValueError("max_ticks must be a positive integer")
-        if not self.store.db.execute("SELECT 1 FROM runs WHERE scope_id=@scope_id").fetchone():
+        if not self.store.db.execute(
+            "SELECT 1 FROM runs WHERE scope_id=@scope_id"
+        ).fetchone():
             raise ValueError("Submit a workflow first")
         for _ in range(max_ticks):
             self.tick(self.now)
@@ -469,7 +637,10 @@ class Engine(Controls):
             if not active:
                 with self.store.transaction():
                     self.store.set_meta("scheduling_blocked", True)
-                    self.store.db.execute("UPDATE runs SET state=%s WHERE scope_id=@scope_id", ("blocked",))
+                    self.store.db.execute(
+                        "UPDATE runs SET state=%s WHERE scope_id=@scope_id",
+                        ("blocked",),
+                    )
                     self.store.event(
                         self.now,
                         "scheduling_blocked",
@@ -486,20 +657,30 @@ class Engine(Controls):
         raise TimeoutError("Simulation tick budget exhausted; durable state retained")
 
     def snapshot(self):
-        """Return serializable state, actual intervals, alarms and audit events."""
+        """
+        汇总批次、实际执行区间、板位、资源锁、报警和审计事件。
+        Args:
+            无。
+        Returns:
+            dict: 可序列化的当前运行快照。
+        """
         db = self.store.db
         run = db.execute("SELECT * FROM runs WHERE scope_id=@scope_id").fetchone()
         plates = db.execute(
             "SELECT * FROM plates WHERE scope_id=@scope_id ORDER BY position_order,id"
         ).fetchall()
         commands = []
-        for row in db.execute("SELECT * FROM commands WHERE scope_id=@scope_id ORDER BY started,step_id"):
+        for row in db.execute(
+            "SELECT * FROM commands WHERE scope_id=@scope_id ORDER BY started,step_id"
+        ):
             item = dict(row)
             item["resources"] = json.loads(item["resources"])
             item["result"] = json.loads(item["result"]) if item["result"] else None
             commands.append(item)
         events = []
-        for row in db.execute("SELECT * FROM events WHERE scope_id=@scope_id ORDER BY seq"):
+        for row in db.execute(
+            "SELECT * FROM events WHERE scope_id=@scope_id ORDER BY seq"
+        ):
             item = dict(row)
             item["body"] = json.loads(item["body"])
             events.append(item)
@@ -511,23 +692,40 @@ class Engine(Controls):
             "control_intent": self.store.meta("control_intent", "run"),
             "recoveries": [
                 {**dict(r), "evidence": json.loads(r["evidence"])}
-                for r in db.execute("SELECT * FROM recovery_cases WHERE scope_id=@scope_id ORDER BY command_id")
+                for r in db.execute(
+                    "SELECT * FROM recovery_cases WHERE scope_id=@scope_id ORDER BY command_id"
+                )
             ],
             "positions": {p["id"]: p["location"] for p in plates},
             "certainty": {p["id"]: p["certainty"] for p in plates},
             "steps": [
-                dict(r) for r in db.execute("SELECT id,state FROM steps WHERE scope_id=@scope_id ORDER BY id")
+                dict(r)
+                for r in db.execute(
+                    "SELECT id,state FROM steps WHERE scope_id=@scope_id ORDER BY id"
+                )
             ],
             "commands": commands,
             "locks": [
-                dict(r) for r in db.execute("SELECT * FROM locks WHERE scope_id=@scope_id ORDER BY resource")
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM locks WHERE scope_id=@scope_id ORDER BY resource"
+                )
             ],
             "alarms": [
-                dict(r) for r in db.execute("SELECT command_id,reason,state FROM alarms WHERE scope_id=@scope_id ORDER BY command_id")
+                dict(r)
+                for r in db.execute(
+                    "SELECT command_id,reason,state FROM alarms WHERE scope_id=@scope_id ORDER BY command_id"
+                )
             ],
             "events": events,
         }
 
     def close(self):
-        """Release the controller connection/lock without stopping device actions."""
+        """
+        释放控制器连接和独占锁，设备动作保持其原有状态。
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        """
         self.store.close()
