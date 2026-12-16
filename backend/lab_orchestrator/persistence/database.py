@@ -21,7 +21,8 @@ def config():
     Returns:
         dict: 主机、端口、库名、用户名和密码。
     """
-    path = Path(os.getenv("LABFLOW_MYSQL_CONFIG", PROJECT_ROOT / ".runtime/mysql.json"))
+    # path = Path(os.getenv("LABFLOW_MYSQL_CONFIG", PROJECT_ROOT / ".runtime/mysql.json"))
+    path = Path(os.getenv("LABFLOW_MYSQL_CONFIG", PROJECT_ROOT / "backend/mysql.json"))
     settings = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     defaults = dict(
         host="127.0.0.1", port=3306, database="labflow", user="labflow", password=""
