@@ -1,18 +1,19 @@
 """Persistent virtual devices; never connect to hardware."""
 
 from pathlib import Path
-import json
-from ..persistence.database import Database
-from ..persistence.storage import digest, encode
+
+from ..bindings import open_device_ledger
+from ..core.serialization import digest
 
 
 class Simulator:
-    def __init__(self, path, faults=None):
+    def __init__(self, path, faults=None, *, ledger_factory=open_device_ledger):
         """
         打开持久化模拟账本，设置按步骤注入的故障。
         Args:
             path (str 或 Path): 用于区分数据库记录范围的逻辑路径。
             faults (dict 或 None): 步骤标识到 lost_ack 或 unknown 的映射，省略时不注入故障，默认为 None。
+            ledger_factory (Callable): 按逻辑路径创建模拟动作账本，实例关闭时释放，默认为 open_device_ledger。
         Returns:
             None: 无返回值。
         """
@@ -21,7 +22,7 @@ class Simulator:
         self.faults = dict(faults or {})
         if any(f not in ("lost_ack", "unknown") for f in self.faults.values()):
             raise ValueError("Unsupported simulated fault")
-        self.db = Database(self.path, ("actions", "driver_commands"))
+        self.ledger = ledger_factory(self.path)
 
     def submit(self, command_id, step, now):
         """
@@ -33,18 +34,13 @@ class Simulator:
         Returns:
             dict: 命令状态为 running、succeeded 或 unknown，成功时附带结束时间和结果。
         """
-        prior = self.db.execute(
-            "SELECT payload_hash FROM actions WHERE scope_id=@scope_id AND id=%s",
-            (command_id,),
-        ).fetchone()
+        payload_hash = digest(step)
+        prior = self.ledger.action(command_id)
         if prior:
-            if prior[0] != digest(step):
+            if prior["payload_hash"] != payload_hash:
                 raise ValueError("Command id payload conflict")
             return self.query(command_id, now)
-        prior_attempt = self.db.execute(
-            "SELECT 1 FROM actions WHERE scope_id=@scope_id AND step_id=%s",
-            (step["id"],),
-        ).fetchone()
+        prior_attempt = self.ledger.action_attempted(step["id"])
         fault = "" if prior_attempt else self.faults.get(step["id"], "")
         # The compatibility entrypoint shares the device-local simulation model.
         # Import here to avoid a cycle with DriverAdapter's legacy ledger reuse.
@@ -68,20 +64,15 @@ class Simulator:
                 "now": now,
             }
         )
-        result = evidence["result"]
-        with self.db:
-            self.db.execute(
-                "INSERT INTO actions VALUES(@scope_id,%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    command_id,
-                    digest(step),
-                    step["id"],
-                    now,
-                    evidence["ended"],
-                    fault,
-                    encode(result),
-                ),
-            )
+        self.ledger.record_action(
+            command_id,
+            payload_hash,
+            step["id"],
+            now,
+            evidence["ended"],
+            fault,
+            evidence["result"],
+        )
         if fault in ("lost_ack", "unknown"):
             raise TimeoutError("Simulated acknowledgement loss")
         return {"state": "running"}
@@ -95,9 +86,18 @@ class Simulator:
         Returns:
             dict: 命令状态为 running、succeeded 或 unknown，成功时附带结束时间和结果。
         """
-        row = self.db.execute(
-            "SELECT * FROM actions WHERE scope_id=@scope_id AND id=%s", (command_id,)
-        ).fetchone()
+        return self._action_result(self.ledger.action(command_id), now)
+
+    @staticmethod
+    def _action_result(row, now):
+        """
+        根据动作记录和虚拟时间确定哪些执行结果可以返回。
+        Args:
+            row (dict 或 None): 查询到的模拟动作记录，未找到时为空。
+            now (float): 当前虚拟时间，单位为秒。
+        Returns:
+            dict: 状态为 unknown、running 或 succeeded，成功时附带结束时间和结果。
+        """
         if row is None or row["fault"] == "unknown":
             return {"state": "unknown"}
         if now < row["ended"]:
@@ -105,7 +105,7 @@ class Simulator:
         return {
             "state": "succeeded",
             "ended": row["ended"],
-            "result": json.loads(row["result"]),
+            "result": row["result"],
         }
 
     def describe(self):
@@ -134,7 +134,7 @@ class Simulator:
         Returns:
             dict: 模拟模式和在线标志。
         """
-        return {"online": self.db is not None, "mode": "simulation"}
+        return {"online": self.ledger is not None, "mode": "simulation"}
 
     def execution_count(self):
         """
@@ -144,9 +144,7 @@ class Simulator:
         Returns:
             int: 已记录的动作总数。
         """
-        return self.db.execute(
-            "SELECT COUNT(*) FROM actions WHERE scope_id=@scope_id"
-        ).fetchone()[0]
+        return self.ledger.action_count()
 
     def close(self):
         """
@@ -159,6 +157,6 @@ class Simulator:
         for device in getattr(self, "_devices", {}).values():
             device.close()
         self._devices = {}
-        if self.db is not None:
-            self.db.close()
-            self.db = None
+        if self.ledger is not None:
+            self.ledger.close()
+            self.ledger = None

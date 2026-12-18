@@ -1,14 +1,16 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue';
-import RunViews from './components/RunViews.vue';
-import DeviceManagement from './components/DeviceManagement.vue';
-import DeviceDebug from './components/DeviceDebug.vue';
-import WorkflowComposer from './components/WorkflowComposer.vue';
+import RunViews from './views/RunViews.vue';
+import DeviceManagement from './views/DeviceManagement.vue';
+import DeviceDebug from './views/DeviceDebug.vue';
+import WorkflowComposer from './views/WorkflowComposer.vue';
 import FlowNoticePanel from './components/FlowNoticePanel.vue';
-import RecoveryView from './components/RecoveryView.vue';
+import RecoveryView from './views/RecoveryView.vue';
 import RunDialogs from './components/RunDialogs.vue';
-import { downloadJson, stateLabel } from './labels.js';
-import { useStation } from './useStation.js';
+import { downloadJson, stateLabel } from './utils/labels.js';
+import { controlPath, fetchReceipt } from './api/batches.js';
+import { availabilityPath } from './api/devices.js';
+import { useStation } from './composables/useStation.js';
 
 const navigation = [
     ['overview', '运行总览'], ['composer', '流程编排'],
@@ -38,7 +40,7 @@ const recovery = ref(null);
 const composer = ref(null);
 const composerReady = ref(false);
 const openingRun = ref(false);
-const { bootstrap, state, notice, connection, busy, ended, canCreate, notify, act, refreshDevices } = useStation();
+const { bootstrap, state, notice, connection, transport, busy, ended, canCreate, admissionMode, notify, act, refreshDevices } = useStation();
 const debugDevice = computed(() => state.value?.devices.find(device => device.id === debugId.value));
 const notices = ref([]);
 let nextNoticeId = 0;
@@ -47,7 +49,7 @@ const completed = computed(() => state.value?.steps.filter(step => step.state ==
 const stepCount = computed(() => state.value?.steps.length ?? 0);
 const alarmCount = computed(() => state.value?.alarms.filter(alarm => alarm.state !== 'resolved').length ?? 0);
 const locks = computed(() => state.value?.locks.length ?? 0);
-const canControl = computed(() => state.value && !busy.value && connection.value !== '连接中断' && !ended.value);
+const canControl = computed(() => state.value && !busy.value && connection.value !== '连接中断' && !ended.value && !state.value.snapshot_stale);
 const blockedCommands = computed(() => {
     const openCases = new Set(state.value?.recoveries.filter(item => item.state === 'open').map(item => item.command_id));
     return state.value?.commands.filter(command => openCases.has(command.id)) ?? [];
@@ -60,13 +62,31 @@ const runHint = computed(() => {
     return hints[runState.value];
 });
 
-function addNotice(text, error = false) {
-    notices.value.unshift({ id: ++nextNoticeId, text, error });
+function addNotice(text, error = false, requestId) {
+    notices.value.unshift({ id: ++nextNoticeId, text, error, requestId });
 }
 
 watch(notice, message => {
-    if (message) addNotice(message.text, message.error);
+    if (message) addNotice(message.text, message.error, message.requestId);
 }, { flush: 'sync' });
+
+async function checkRequest(message) {
+    if (message.checking) return;
+    message.checking = true;
+    try {
+        const receipt = await fetchReceipt(message.requestId);
+        const labels = {
+            queued: '排队中', preparing: '校验中', running: '执行中，请勿重复提交',
+            succeeded: '执行成功', failed: '执行失败，请核对工作站状态',
+            cancelled: '已取消，未执行', rejected: '队列已满，未执行'
+        };
+        message.result = (labels[receipt.status] ?? receipt.status) + '，排队 ' + receipt.queue_ms + ' 毫秒';
+    } catch (error) {
+        message.result = error.status === 404 ? '记录已过期或服务已重启，请核对工作站状态' : error.message;
+    } finally {
+        message.checking = false;
+    }
+}
 
 function actor() {
     const value = operator.value.trim();
@@ -98,8 +118,8 @@ async function openRun(preferred) {
     openingRun.value = true;
     const currentView = view.value;
     try {
-        const catalog = await composer.value.runOptions();
-        if (canCreate.value && view.value === currentView) dialogs.value.openNew(catalog, preferred);
+        const catalog = await composer.value.runOptions(preferred);
+        if (canCreate.value && view.value === currentView) dialogs.value.openNew(catalog, preferred, admissionMode.value === 'parallel');
     } catch (error) {
         notify('无法加载实验流程：' + error.message, true);
     } finally {
@@ -107,24 +127,32 @@ async function openRun(preferred) {
     }
 }
 
+function selectBatch(event) {
+    const id = event.target.value;
+    event.target.value = state.value.run_id;
+    try {
+        act(controlPath(id, 'select'), { actor: actor() });
+    } catch (error) { notify(error.message, true); }
+}
+
 function control(action) {
     try {
-        act(`/api/v1/runs/${state.value.run_id}/${action}`, {
+        act(controlPath(state.value.run_id, action), {
             actor: actor(), expected_version: state.value.version
         });
-    } catch (error) { notify(error.message, true); }
+    } catch (error) { notify(error.message, true, error.requestId); }
 }
 
 function endRun() {
     try {
-        act(`/api/v1/runs/${state.value.run_id}/terminate`, { actor: actor() });
-    } catch (error) { notify(error.message, true); }
+        act(controlPath(state.value.run_id, 'terminate'), { actor: actor() });
+    } catch (error) { notify(error.message, true, error.requestId); }
 }
 
 function setDeviceAvailability(id, enabled) {
     try {
-        act(`/api/v1/devices/${encodeURIComponent(id)}/availability`, { enabled, actor: actor() });
-    } catch (error) { notify(error.message, true); }
+        act(availabilityPath(id), { enabled, actor: actor() });
+    } catch (error) { notify(error.message, true, error.requestId); }
 }
 </script>
 
@@ -148,16 +176,26 @@ function setDeviceAvailability(id, enabled) {
             <div v-else class="breadcrumb">工作站 / <span id="page-name">{{ navigation.find(([id]) => id === view)[1] }}</span></div>
             <div class="operator station-status">
                 <span><span class="dot" aria-hidden="true"></span>本地模拟工作站</span>
-                <span id="connection" class="connection">{{ connection }}</span>
+                <span id="connection" class="connection" :data-transport="transport"
+                    :title="transport === 'websocket' ? 'WebSocket 实时推送' : 'HTTP 同步与自动重连'">{{ connection }}</span>
             </div>
         </header>
-        <FlowNoticePanel :messages="notices"
+        <FlowNoticePanel :messages="notices" @check="checkRequest"
             @remove="id => notices = notices.filter(message => message.id !== id)"
             @clear="notices = []" />
         <div v-show="view === 'overview'" class="page-title">
             <h1>工作站排程与执行</h1>
-            <button id="new-run" class="primary" :disabled="!canCreate || !composerReady || openingRun" @click="openRun()">＋ 新建模拟批次</button>
+            <button id="new-run" class="primary" :disabled="!canCreate || !composerReady || openingRun" @click="openRun()">{{ admissionMode === 'parallel' ? '＋ 加入并行批次' : '＋ 新建模拟批次' }}</button>
         </div>
+        <label v-if="['overview', 'recovery'].includes(view) && state?.batch_group?.length > 1" class="batch-picker">
+            当前控制批次（工作站共享）
+            <select id="batch-picker" :value="state.run_id" :disabled="busy || state.snapshot_stale" @change="selectBatch">
+                <option v-for="batch in state.batch_group" :key="batch.run_id" :value="batch.run_id">
+                    {{ batch.name }} · {{ batch.run_id.slice(0, 8) }} · {{ stateLabel(batch.state) }} · {{ batch.sim_time }} 秒
+                </option>
+            </select>
+        </label>
+        <p v-if="state?.snapshot_stale" role="alert" class="notice error">{{ state.service_error }}</p>
         <section v-show="view === 'overview'" class="stats">
             <article><span>批次状态</span><strong id="stat-state">{{ stateLabel(runState) }}</strong>
                 <small id="stat-run">{{ state?.run_id ? (state.workflow.name || state.workflow.definition_id) + ' · ' + state.run_id.slice(0, 8) : '等待创建批次' }}</small>
@@ -174,7 +212,7 @@ function setDeviceAvailability(id, enabled) {
         <RunViews :view="view" :state="state">
             <template #device-management>
                 <DeviceManagement :state="state" :busy="busy" :connected="connection === '已连接'"
-                    :profiles="bootstrap?.device_profiles || []" :actor="actor" :act="act" :notify="notify"
+                    :catalog="bootstrap?.device_catalog || []" :profiles="bootstrap?.device_profiles || []" :actor="actor" :act="act" :notify="notify"
                     :fixed-device="bootstrap?.workcell.transport.robot_id"
                     @refresh="refreshDevices" @set-availability="setDeviceAvailability" @open-debug="openDeviceDebug" />
             </template>
@@ -213,6 +251,8 @@ function setDeviceAvailability(id, enabled) {
 </template>
 
 <style>
+.batch-picker { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+.batch-picker select { min-width: 0; max-width: 100%; }
 main > :is(#view-devices, #view-logs, #view-recovery) { margin-block-start: 20px; }
 .sidebar .sidebar-operator { display: grid; gap: 5px; }
 .sidebar-operator input { width: 100%; min-width: 0; padding: 5px 8px; }

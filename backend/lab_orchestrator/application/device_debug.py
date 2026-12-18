@@ -3,22 +3,8 @@
 from contextlib import closing
 from uuid import uuid4
 
+from ..devices.catalog import catalog
 from ..devices.driver.registry import create_device
-
-# Display name and optional editable method preset, keyed by capability.
-DEMOS = {
-    "plate.transport": ("模拟转运", ""),
-    "liquid.transfer": ("模拟移液", "TRANSFER-DEMO"),
-    "plate.seal": ("模拟封膜", ""),
-    "plate.peel": ("模拟撕膜", ""),
-    "plate.shake": ("模拟振荡", "SHAKE-DEMO"),
-    "storage.store": ("模拟存入", ""),
-    "storage.retrieve": ("模拟取出", ""),
-    "stack.present": ("模拟供板", ""),
-    "fluorescence.measure": ("模拟荧光读数", "READ-DEMO"),
-    "plate.centrifuge": ("模拟离心", "SPIN-DEMO"),
-    "identity.scan": ("模拟扫码", ""),
-}
 
 
 def debug_options(device, transport):
@@ -45,8 +31,8 @@ def debug_options(device, transport):
     for capability in device["capabilities"]:
         input_data = {"sample_id": "DEMO-001"}
         parameter = None
-        if capability in DEMOS:
-            label, method = DEMOS[capability]
+        if action := catalog().actions.get(capability):
+            label, method = action["debug_label"], action["debug_method"]
             if method:
                 parameter = {"key": "method_id", "label": "方法编号", "default": method}
             if capability == "plate.transport":

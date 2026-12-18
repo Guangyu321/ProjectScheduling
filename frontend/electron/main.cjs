@@ -6,14 +6,14 @@ const origin = 'labflow://app';
 const assets = path.join(__dirname, '..', 'dist');
 const assetTypes = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
 const apiPaths = {
-    GET: [/^\/api\/v1\/(?:bootstrap|state|history|events|alarms\/(?:live|history)|devices|simulations|recipes|recipes\/(?:catalog|draft)|drivers)$/, /^\/api\/v1\/devices\/[^/]+(?:\/debug)?$/],
+    GET: [/^\/api\/v1\/(?:bootstrap|state|history|events|alarms\/(?:live|history)|devices|simulations|recipes|recipes\/(?:catalog|draft)|drivers|requests\/[a-f0-9]{32})$/, /^\/api\/v1\/devices\/[^/]+(?:\/debug)?$/],
     POST: [
-        /^\/api\/v1\/(?:recipes(?:\/(?:draft|preview|validate-action|save-action|rename|delete))?|simulations(?:\/(?:update|delete))?|runs(?:\/[a-z0-9-]+\/(?:pause|resume|cancel|terminate|recover))?|alarms\/[a-z0-9-]+\/acknowledge|recoveries\/[a-z0-9-]+\/(?:resolve|handle))$/i,
+        /^\/api\/v1\/(?:recipes(?:\/(?:draft|preview|validate-action|save-action|rename|delete))?|simulations(?:\/(?:update|delete))?|runs(?:\/[a-z0-9-]+\/(?:pause|resume|cancel|terminate|recover|select))?|alarms\/[a-z0-9-]+\/acknowledge|recoveries\/[a-z0-9-]+\/(?:resolve|handle))$/i,
         /^\/api\/v1\/devices(?:\/[^/]+\/(?:availability|configuration|delete|debug))?$/
     ]
 };
-const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    + "img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+const csp = api => "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    + `img-src 'self' data:; connect-src 'self' ${api.replace(/^http:/, 'ws:')}; object-src 'none'; frame-ancestors 'none'; base-uri 'none'`;
 
 protocol.registerSchemesAsPrivileged([
     { scheme: 'labflow', privileges: { standard: true, secure: true, supportFetchAPI: true } }
@@ -50,9 +50,14 @@ async function forward(request, pathname, api) {
         if (!upstream.headers.get('Content-Type')?.includes('application/json')) {
             return jsonError(502, '工作站 API 返回了无法识别的响应。');
         }
+        const requestId = upstream.headers.get('X-Request-ID');
         return new Response(await upstream.text(), {
             status: upstream.status,
-            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
+            headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+                ...(requestId ? { 'X-Request-ID': requestId } : {})
+            }
         });
     } catch {
         return jsonError(503, '无法连接本机 Python 后端。');
@@ -65,6 +70,7 @@ async function handleRequest(request, api) {
     const pathname = url.pathname;
     if (pathname.startsWith('/api/')) return forward(request, pathname, api);
     if (request.method !== 'GET') return jsonError(405, '不支持此请求。');
+    if (url.pathname === '/config.json') return Response.json({ apiBase: api });
 
     const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
     if (!['index.html', 'style.css', 'composer.css'].includes(relative) &&
@@ -74,7 +80,7 @@ async function handleRequest(request, api) {
         return new Response(content, {
             headers: {
                 'Content-Type': assetTypes[path.extname(relative)],
-                'Content-Security-Policy': csp,
+                'Content-Security-Policy': csp(api),
                 'X-Content-Type-Options': 'nosniff'
             }
         });

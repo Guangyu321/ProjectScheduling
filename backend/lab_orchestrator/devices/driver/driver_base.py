@@ -5,7 +5,7 @@ from collections import deque
 from enum import Enum
 import json
 import math
-from ...persistence.storage import encode
+from ...core.serialization import encode
 
 
 class CommonStatus(str, Enum):

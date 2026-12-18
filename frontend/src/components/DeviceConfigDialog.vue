@@ -1,8 +1,9 @@
 <script setup>
 import { computed, nextTick, ref } from 'vue';
-import { stateLabel } from '../labels.js';
+import { stateLabel } from '../utils/labels.js';
+import { configurationPath } from '../api/devices.js';
 
-const props = defineProps({ profiles: Array, actor: Function, act: Function, busy: Boolean });
+const props = defineProps({ catalog: Array, profiles: Array, actor: Function, act: Function, busy: Boolean });
 const emit = defineEmits(['saved']);
 const dialog = ref(null);
 const detail = ref(null);
@@ -13,6 +14,7 @@ const modes = { create: '添加设备', view: '设备详情', edit: '修改设�
 const writable = computed(() => ['create', 'edit'].includes(mode.value));
 const fixed = computed(() => Boolean(detail.value?.fixed));
 const customModel = computed(() => form.value.kind === 'custom');
+const model = computed(() => props.catalog.find(item => item.kind === form.value.kind));
 const profile = computed(() => props.profiles.find(item => item.kind === form.value.kind));
 const builtInCapabilities = computed(() => mode.value === 'create' ? profile.value?.capabilities ?? [] :
     detail.value?.device?.capabilities.filter(capability => !capability.startsWith('custom.')) ?? []);
@@ -20,7 +22,8 @@ const blankSlot = () => ({ point: '', reachable: true });
 const blankAction = () => ({ name: '', id: '' });
 
 function selectKind() {
-    form.value.slots = Array.from({ length: profile.value?.slot_count ?? 1 }, blankSlot);
+    form.value.slots = profile.value?.reachable_slots?.map(reachable => ({ point: '', reachable }))
+        ?? Array.from({ length: profile.value?.slot_count ?? 1 }, blankSlot);
     if (customModel.value && !form.value.custom_actions.length) form.value.custom_actions.push(blankAction());
     if (!customModel.value) form.value.custom_actions = form.value.custom_actions.filter(action => action.name || action.id);
 }
@@ -45,11 +48,7 @@ function submit() {
     if (props.busy) return;
     try {
         const fields = { actor: props.actor(), expected_revision: detail.value.workcell_revision };
-        let path = '/api/v1/devices';
-        if (mode.value !== 'create') {
-            const action = mode.value === 'delete' ? 'delete' : 'configuration';
-            path += `/${encodeURIComponent(detail.value.device.id)}/${action}`;
-        }
+        const path = configurationPath(mode.value, detail.value.device?.id);
         if (writable.value) {
             const { kind, number, model_name, custom_actions, physical_location, protocol, state, slots } = form.value;
             fields.device = { physical_location, protocol, state };
@@ -73,6 +72,9 @@ defineExpose({ open });
     <dialog ref="dialog" id="device-config-dialog" aria-labelledby="device-config-title">
         <form @submit.prevent="submit">
             <h2 id="device-config-title">{{ modes[mode] }}</h2>
+            <p v-if="model && mode !== 'delete'" class="muted">
+                {{ model.category }} · {{ form.model_name || model.model }} · 模板版本 {{ model.version }}
+            </p>
             <template v-if="writable">
                 <p v-if="mode === 'edit'" class="muted">{{ detail.device.display_name }} · {{ detail.device.id }}</p>
                 <div class="form-grid">

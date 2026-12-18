@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue';
-import { deviceLabels } from '../labels.js';
+import { deviceLabels } from '../utils/labels.js';
 
 const props = defineProps({ report: Object, devices: Array, operationLabel: Function });
 const deviceLabel = computed(() => deviceLabels(props.devices));

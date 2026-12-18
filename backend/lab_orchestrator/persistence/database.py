@@ -1,132 +1,98 @@
 """MySQL connections, single-writer namespaces and transaction boundaries."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from hashlib import sha256
-import json
 import os
-import re
 from pathlib import Path
 
-import pymysql
-from ..paths import PROJECT_ROOT
+import sqlalchemy as sa
+from .models import Base, Batch, Meta
+from .ledger import Ledger
+from ..core.config import mysql_config as config
+from .connections import LedgerSession, engine_for
+from .migration import migrate
 
-
-def config():
-    """
-    按环境变量、配置文件、默认值的优先级读取并校验 MySQL 连接参数。
-    Args:
-        无。
-    Returns:
-        dict: 主机、端口、库名、用户名和密码。
-    """
-    # path = Path(os.getenv("LABFLOW_MYSQL_CONFIG", PROJECT_ROOT / ".runtime/mysql.json"))
-    path = Path(os.getenv("LABFLOW_MYSQL_CONFIG", PROJECT_ROOT / "backend/mysql.json"))
-    settings = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
-    defaults = dict(
-        host="127.0.0.1", port=3306, database="labflow", user="labflow", password=""
-    )
-    result = {
-        k: os.getenv("LABFLOW_MYSQL_" + k.upper(), settings.get(k, v))
-        for k, v in defaults.items()
-    }
-    result["port"] = int(result["port"])
-    if not 1 <= result["port"] <= 65535:
-        raise ValueError("MySQL 端口应在 1 到 65535 之间")
-    if any(
-        not isinstance(result[k], str) or not result[k].strip()
-        for k in ("host", "database", "user")
-    ):
-        raise ValueError("请填写 MySQL 地址、库名和用户名")
-    return result
+# 绑定只作用于当前工作站的控制线程，独立目录和预演继续沿用原有隔离规则。
+_station = ContextVar("station", default=None)
 
 
 def namespace(path):
     """
-    将规范化的逻辑路径转换为稳定的数据范围标识，无需创建文件。
+    为默认站点下的账本按站点标识和相对路径生成摘要，独立目录使用绝对路径。
     Args:
-        path (str 或 Path): 用于区分数据库记录范围的逻辑路径。
+        path (str 或 Path): 区分账本数据范围的逻辑路径。
     Returns:
-        str: 绝对路径的 SHA-256 十六进制摘要。
+        str: 用于数据隔离的 SHA-256 十六进制摘要。
     """
-    return sha256(os.path.normcase(str(Path(path).resolve())).encode()).hexdigest()
+    absolute = Path(path).resolve()
+    key = os.path.normcase(str(absolute))
+    binding = _station.get()
+    if binding is not None:
+        directory, station_key = binding
+        if absolute.is_relative_to(directory):
+            relative = absolute.relative_to(directory)
+            key = f"labflow/{station_key}/{relative.as_posix()}"
+    return sha256(key.encode()).hexdigest()
 
 
-@lru_cache
-def definitions():
+def bind_station(directory, station_id):
     """
-    读取建表脚本并为每张表附加存储引擎和字符集选项。
+    将当前上下文的默认数据目录绑定到稳定站点标识，不查找或迁入其他目录的账本。
     Args:
-        无。
+        directory (str 或 Path): 工作站数据的逻辑根目录。
+        station_id (str): 配置文件中的非空工作站标识。
     Returns:
-        dict: 以表名为键的 MySQL 建表语句。
+        None: 无返回值。
     """
-    schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-    return {
-        sql.split()[5]: sql.strip()
-        + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
-        for sql in schema.split(";")
-        if sql.strip()
-    }
+    if not isinstance(station_id, str) or not station_id.strip():
+        raise ValueError("station_id required")
+    station_key = sha256(("labflow/station/" + station_id).encode()).hexdigest()
+    _station.set((Path(directory).resolve(), station_key))
+
+
+def provision(settings):
+    """
+    显式初始化时仅在 MySQL 报告库不存在时建库，随后执行 Alembic 迁移。
+    Args:
+        settings (dict): 包含主机、端口、库名和认证信息的 MySQL 连接配置。
+    Returns:
+        str 或 None: 迁移脚本的当前目标版本。
+    """
+    try:
+        with engine_for(**settings).connect():
+            pass
+    except sa.exc.OperationalError as error:
+        # 1049 表示指定库不存在。认证失败、连接错误等不得触发建库。
+        if error.orig.args[:1] != (1049,):
+            raise
+        server = dict(settings, database=None)
+        with engine_for(**server).begin() as conn:
+            conn.execute(
+                sa.schema.CreateSchema(settings["database"], if_not_exists=True)
+            )
+    return initialize(**settings)
 
 
 @lru_cache
 def initialize(host, port, database, user, password):
     """
-    首次使用一组连接配置时在目标数据库中初始化表结构。
+    首次使用一组连接参数时执行迁移，失败结果不会进入缓存。
     Args:
-        host (str): MySQL 主机地址。
-        port (int): MySQL 服务端口。
+        host (str): MySQL 服务地址。
+        port (int): MySQL 服务的监听端口。
         database (str): 目标数据库名称。
         user (str): 数据库用户名。
         password (str): 数据库连接密码。
     Returns:
-        None: 无返回值。
+        str 或 None: 迁移脚本的当前目标版本。
     """
-    with pymysql.connect(
-        host=host,
-        port=port,
-        database=database,
-        user=user,
-        password=password,
-        charset="utf8mb4",
-        connect_timeout=5,
-    ) as conn:
-        with conn.cursor() as cursor:
-            for statement in definitions().values():
-                cursor.execute(statement)
-
-
-class Row(dict):
-    def __getitem__(self, key):
-        """
-        按列名或列序号读取当前行中的值。
-        Args:
-            key (str 或 int): 列名或从 0 开始的列序号。
-        Returns:
-            object: 指定列的原始字段值。
-        """
-        if isinstance(key, int):
-            return tuple(self.values())[key]
-        return super().__getitem__(key)
-
-
-class Cursor(pymysql.cursors.DictCursor):
-    dict_type = Row
-
-    def _conv_row(self, row):
-        """
-        将查询行转换为字典并移除内部数据范围字段。
-        Args:
-            row (tuple 或 None): 数据库游标返回的原始行。
-        Returns:
-            Row 或 None: 去掉 scope_id 的记录，没有数据时为 None。
-        """
-        result = super()._conv_row(row)
-        if result is not None:
-            result.pop("scope_id", None)
-        return result
+    settings = dict(
+        host=host, port=port, database=database, user=user, password=password
+    )
+    with closing(LedgerSession(settings, "migration")) as session:
+        return migrate(session.connection)
 
 
 _preview = ContextVar("preview", default=False)
@@ -148,101 +114,84 @@ def preview_tables():
         _preview.reset(token)
 
 
-class Database:
-    """One connection per ledger. @scope_id is fixed for its entire lifetime."""
+class Database(Ledger):
+    """每个账本固定一个范围和物理连接。"""
 
-    def __init__(self, path, tables=()):
+    def __init__(self, path, tables=(), *, scope=None, role="utility"):
         """
-        打开固定数据范围的 MySQL 连接，在预演模式下创建指定临时表。
+        为指定数据范围打开独占数据库连接，预演时创建所需的临时表和索引。
         Args:
-            path (str 或 Path): 用于区分数据库记录范围的逻辑路径。
-            tables (Iterable[str]): 预演时需要创建的临时表名，默认为 ()。
+            path (str 或 Path): 区分账本数据范围的逻辑路径。
+            tables (Iterable[str]): 预演连接需要的临时表名，默认为 ()。
+            scope (str 或 None): 显式账本范围，省略时按逻辑路径计算，默认为 None。
+            role (str): 账本的连接角色，用于区分权限和统计用途，默认为 'utility'。
         Returns:
             None: 无返回值。
         """
         settings = config()
         initialize(**settings)
-        self.scope = namespace(path)
-        self.conn = pymysql.connect(
-            **settings,
-            charset="utf8mb4",
-            autocommit=True,
-            cursorclass=Cursor,
-            connect_timeout=5,
-            read_timeout=25,
-            write_timeout=25
-        )
+        self.scope = scope if scope is not None else namespace(path)
+        super().__init__(settings, "preview" if _preview.get() else role)
         try:
-            self.execute("SET @scope_id=%s", (self.scope,))
             if _preview.get():
-                for table in tables:
-                    # MySQL temporary tables cannot have foreign keys.
-                    ddl = definitions()[table].replace(
-                        "CREATE TABLE IF NOT EXISTS", "CREATE TEMPORARY TABLE"
+                # 临时表遮蔽同名正式表，不能携带外键，也不能按名称检查是否存在。
+                metadata = sa.MetaData()
+                for name in tables:
+                    table = Base.metadata.tables[name].to_metadata(metadata)
+                    table._prefixes = ["TEMPORARY"]
+                    self._execute(
+                        sa.schema.CreateTable(table, include_foreign_key_constraints=[])
                     )
-                    self.execute(re.sub(r",\s*FOREIGN KEY[^\n]+", "", ddl))
+                    for index in table.indexes:
+                        self._execute(sa.schema.CreateIndex(index))
         except BaseException:
             self.close()
             raise
 
-    def execute(self, sql, args=()):
+    def controller_lock(self):
         """
-        执行单条参数化 SQL 语句。
-        Args:
-            sql (str): 含参数占位符的 SQL 语句。
-            args (tuple、list 或 dict): 与 SQL 占位符对应的参数，默认为 ()。
-        Returns:
-            Cursor: 执行完成后可用于读取结果的游标。
-        """
-        cursor = self.conn.cursor()
-        cursor.execute(sql, args)
-        return cursor
-
-    def executemany(self, sql, args):
-        """
-        使用多组参数批量执行 SQL 并关闭游标。
-        Args:
-            sql (str): 含参数占位符的 SQL 语句。
-            args (Iterable): 每次执行所需的参数序列或映射集合。
-        Returns:
-            None: 无返回值。
-        """
-        with self.conn.cursor() as cursor:
-            cursor.executemany(sql, args)
-
-    def __enter__(self):
-        """
-        开启数据库事务。
+        尝试立即取得当前库和账本范围对应的 MySQL 控制器锁。
         Args:
             无。
         Returns:
-            Database: 已开启事务的当前连接包装对象。
+            bool: 成功持有命名锁时为 True。
         """
-        self.conn.begin()
-        return self
+        key = sa.func.sha2(sa.func.concat(sa.func.database(), self.scope), 256)
+        return self.scalar(sa.select(sa.func.get_lock(key, 0))) == 1
 
-    def __exit__(self, exc_type, exc, tb):
+    def listener(self, scope):
         """
-        根据上下文退出时是否出现异常提交或回滚事务。
+        查询指定工作站保存的 HTTP 监听记录。
         Args:
-            exc_type (type 或 None): 异常类型，正常退出时为空。
-            exc (BaseException 或 None): 捕获的异常实例。
-            tb (TracebackType 或 None): 异常发生时的调用栈。
+            scope (str): 目标工作站的账本范围标识。
         Returns:
-            None: 无返回值。
+            str 或 None: 监听配置的 JSON 文本，未登记时为空。
         """
-        if exc_type is None:
-            self.conn.commit()
-        else:
-            self.conn.rollback()
+        return self.scalar(
+            sa.select(Meta.value).where(
+                Meta.scope_id == scope, Meta.name == "http_listener"
+            )
+        )
 
-    def close(self):
+    def check(self):
         """
-        关闭仍处于打开状态的 MySQL 连接。
+        用临时表验证建表和增删改权限并统计库内批次总量。
         Args:
             无。
         Returns:
-            None: 无返回值。
+            tuple: MySQL 版本字符串和全库批次数。
         """
-        if self.conn.open:
-            self.conn.close()
+        table = sa.Table(
+            "labflow_check",
+            sa.MetaData(),
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=False),
+            prefixes=["TEMPORARY"],
+        )
+        self._execute(sa.schema.CreateTable(table))
+        with self:
+            self._execute(table.insert().values(id=1))
+            self._execute(table.update().where(table.c.id == 1).values(id=2))
+            self._execute(table.delete().where(table.c.id == 2))
+        return self.scalar(sa.select(sa.func.version())), self.scalar(
+            sa.select(sa.func.count()).select_from(Batch)
+        )

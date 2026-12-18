@@ -1,13 +1,13 @@
 """Build and persist device instances in the editable station topology."""
 
-import re
 from uuid import uuid4
 
+from ..core.exceptions import ResourceNotFoundError
 from ..workflows.validation import normalize_custom_actions, require
-from .station import DEVICE_NAMES, numbered_devices
+from .station import numbered_devices
 
 
-class DeviceNotFoundError(ValueError):
+class DeviceNotFoundError(ResourceNotFoundError):
     pass
 
 
@@ -29,49 +29,6 @@ def device_slots(cell, device_id):
         }
         for slot in cell["locations"]
         if slot["device_id"] == device_id
-    ]
-
-
-def device_profiles(example):
-    """
-    从示例工作站提取可用于新增设备的配置，排除转运机器人。
-    Args:
-        example (dict): 提供设备预设的示例工作站配置。
-    Returns:
-        dict: 以设备类型为键的示例配置。
-    """
-    return {
-        device["kind"]: device
-        for device in example["devices"]
-        if device["id"] != example["transport"]["robot_id"]
-    }
-
-
-def profile_options(example):
-    """
-    生成新增设备时可选的预设型号及自定义模拟设备选项。
-    Args:
-        example (dict): 提供设备预设的示例工作站配置。
-    Returns:
-        list: 包含类型、名称、板位数和能力的选项列表。
-    """
-    profiles = [
-        {
-            "kind": kind,
-            "name": DEVICE_NAMES.get(kind, kind),
-            "slot_count": len(device_slots(example, device["id"])),
-            "capabilities": device["capabilities"],
-        }
-        for kind, device in device_profiles(example).items()
-    ]
-    return [
-        *profiles,
-        {
-            "kind": "custom",
-            "name": "自定义模拟设备",
-            "slot_count": 1,
-            "capabilities": [],
-        },
     ]
 
 
@@ -154,12 +111,12 @@ def _slot_changes(cell, device, records, old_slots):
     return slots, reachable
 
 
-def change_device(cell, example, action, device_id, values):
+def change_device(cell, profiles, action, device_id, values):
     """
     按设备变更同步调整工作站的板位、资源和可达范围。
     Args:
         cell (dict): 工作站的设备、板位、资源和转运配置。
-        example (dict): 提供设备预设的示例工作站配置。
+        profiles (dict): 按设备类型索引的型号预设。
         action (str): 变更方式，可选 create、update 或 delete。
         device_id (str 或 None): 目标设备标识，新建时可为空。
         values (dict 或 None): 新建或更新的设备字段，删除时无需提供。
@@ -223,30 +180,12 @@ def change_device(cell, example, action, device_id, values):
     )
     if action == "create":
         kind = values.get("kind")
-        profiles = device_profiles(example)
         require(
-            isinstance(kind, str) and (kind in profiles or kind == "custom"),
+            isinstance(kind, str) and kind in profiles,
             "请选择设备型号",
         )
-        if kind == "custom":
-            plate_types = sorted(
-                {
-                    plate_type
-                    for device in example["devices"]
-                    for plate_type in device["plate_types"]
-                }
-            )
-            profile = {
-                "id": "custom",
-                "kind": "custom",
-                "capabilities": [],
-                "plate_types": plate_types,
-                "state": "idle",
-                "driver": "simulated",
-            }
-        else:
-            profile = profiles[kind]
-        prefix = re.sub(r"[_-]\d+$", "", profile["id"])
+        profile = profiles[kind]
+        prefix = profile["prefix"]
     else:
         kind = previous["kind"]
 
@@ -280,7 +219,15 @@ def change_device(cell, example, action, device_id, values):
             not any(device["id"] == device_id for device in devices),
             "设备 ID 已存在，请更换编号",
         )
-        previous = {**profile, "id": device_id, "instance_id": uuid4().hex}
+        previous = {
+            "kind": kind,
+            "id": device_id,
+            "instance_id": uuid4().hex,
+            "driver": "simulated",
+            "state": "idle",
+            "capabilities": profile["capabilities"],
+            "plate_types": profile["plate_types"],
+        }
     device = {**previous, "number": number}
     if kind == "custom" or "model_name" in values:
         model = values.get("model_name", device.get("model_name"))
@@ -339,14 +286,7 @@ def change_device(cell, example, action, device_id, values):
         old_slots = device_slots(cell, device_id)
         records = values.get("slots")
         if "slots" not in values:
-            records = (
-                [{"reachable": True}]
-                if kind == "custom"
-                else [
-                    {"reachable": slot["reachable"]}
-                    for slot in device_slots(example, profile["id"])
-                ]
-            )
+            records = [{"reachable": flag} for flag in profile["reachable_slots"]]
         slots, reachable = _slot_changes(cell, device, records, old_slots)
         old_ids = {slot["id"] for slot in old_slots}
         result["locations"] = [

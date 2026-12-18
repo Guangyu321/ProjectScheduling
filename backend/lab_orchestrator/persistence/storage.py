@@ -1,63 +1,41 @@
 """Durable controller state and simulation event log."""
 
+from sqlalchemy import case
+from .models import Meta, Plate, Alarm, Event
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
+from ..core.exceptions import LabFlowError
+from ..core.serialization import digest, encode
 from .database import Database
 
 
-def encode(value):
-    """
-    按键排序并生成紧凑的 JSON 文本，拒绝非有限数值。
-    Args:
-        value (object): 可序列化为 JSON 的数据。
-    Returns:
-        str: 保留 Unicode 字符的 JSON 文本。
-    """
-    return json.dumps(
-        value,
-        sort_keys=True,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    )
-
-
-def digest(value):
-    """
-    计算规范化 JSON 数据的 SHA-256 摘要。
-    Args:
-        value (object): 可序列化为 JSON 的数据。
-    Returns:
-        str: 用于比对数据内容的十六进制摘要。
-    """
-    return hashlib.sha256(encode(value).encode("utf-8")).hexdigest()
-
-
-class DatabaseInUseError(RuntimeError):
+class DatabaseInUseError(RuntimeError, LabFlowError):
     """The controller lock is held by another process or Store instance."""
 
-    def __init__(self, path):
+    def __init__(self, path, scope=None):
         """
         保存已被其他控制器占用的逻辑路径并构造异常消息。
         Args:
             path (str 或 Path): 用于区分数据库记录范围的逻辑路径。
+            scope (str 或 None): 实际占用的数据范围标识，默认为 None。
         Returns:
             None: 无返回值。
         """
         self.path = Path(path)
+        self.scope = scope
         super().__init__(
             f"Another controller owns this simulation database: {self.path}"
         )
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, read_scope=None):
         """
-        打开控制器数据表并尝试获取当前数据范围的独占锁。
+        打开工作站账本，仅写入连接获取当前数据范围的独占锁。
         Args:
             path (str 或 Path): 用于区分数据库记录范围的逻辑路径。
+            read_scope (str 或 None): 设置后以只读事务访问指定工作站，默认为 None。
         Returns:
             None: 无返回值。
         """
@@ -75,15 +53,29 @@ class Store:
                 "recovery_cases",
                 "events",
             ),
+            scope=read_scope,
+            role="reader" if read_scope is not None else "controller",
         )
         try:
-            if not self.db.execute(
-                "SELECT GET_LOCK(SHA2(CONCAT(DATABASE(),@scope_id),256),0)"
-            ).fetchone()[0]:
-                raise DatabaseInUseError(self.path)
+            if read_scope is not None:
+                # Reuse the resolved station binding, never the writer connection or lock.
+                return
+            if not self.db.controller_lock():
+                raise DatabaseInUseError(self.path, self.db.scope)
         except BaseException:
             self.close()
             raise
+
+    @property
+    def scope(self):
+        """
+        读取当前工作站账本使用的数据范围标识。
+        Args:
+            无。
+        Returns:
+            str: 数据库连接绑定的范围标识。
+        """
+        return self.db.scope
 
     def transaction(self):
         """
@@ -104,13 +96,15 @@ class Store:
         Returns:
             None: 无返回值。
         """
-        position = self.db.execute(
-            "SELECT COALESCE(MAX(position_order),0)+1 FROM plates WHERE scope_id=@scope_id"
-        ).fetchone()[0]
-        self.db.execute(
-            """UPDATE plates SET position_order=IF(location=%s,position_order,%s),
-               location=%s,certainty='known' WHERE scope_id=@scope_id AND id=%s""",
-            (location, position, location, plate_id),
+        position = self.db.maximum(Plate, Plate.position_order) + 1
+        self.db.change(
+            Plate,
+            Plate.id == plate_id,
+            position_order=case(
+                (Plate.location == location, Plate.position_order), else_=position
+            ),
+            location=location,
+            certainty="known",
         )
 
     def event(self, now, kind, subject, body=None):
@@ -124,18 +118,20 @@ class Store:
         Returns:
             None: 无返回值。
         """
-        seq = self.db.execute(
-            "SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE scope_id=@scope_id"
-        ).fetchone()[0]
+        seq = self.db.maximum(Event, Event.seq) + 1
         utc = datetime.now(timezone.utc).isoformat()
-        self.db.execute(
-            "INSERT INTO events VALUES(@scope_id,%s,%s,%s,%s,%s,%s)",
-            (seq, utc, now, kind, subject, encode(body or {})),
+        self.db.add(
+            Event,
+            seq=seq,
+            utc=utc,
+            sim_time=now,
+            kind=kind,
+            subject=subject,
+            body=encode(body or {}),
         )
         if kind == "blocked":
-            self.db.execute(
-                "UPDATE alarms SET occurred_at=%s WHERE scope_id=@scope_id AND command_id=%s",
-                (utc, body["command_id"]),
+            self.db.change(
+                Alarm, Alarm.command_id == body["command_id"], occurred_at=utc
             )
 
     def meta(self, key, default=None):
@@ -147,9 +143,7 @@ class Store:
         Returns:
             object: 已保存的 JSON 值，未找到时返回指定的默认值。
         """
-        row = self.db.execute(
-            "SELECT value FROM meta WHERE scope_id=@scope_id AND name=%s", (key,)
-        ).fetchone()
+        row = self.db.one(Meta, Meta.name == key, columns=(Meta.value,))
         return json.loads(row[0]) if row else default
 
     def set_meta(self, key, value):
@@ -161,10 +155,8 @@ class Store:
         Returns:
             None: 无返回值。
         """
-        self.db.execute(
-            "INSERT INTO meta VALUES(@scope_id,%s,%s) AS new ON DUPLICATE KEY UPDATE value=new.value",
-            (key, encode(value)),
-        )
+        encoded = encode(value)
+        self.db.upsert(Meta, dict(value=encoded), name=key, value=encoded)
 
     def close(self):
         """

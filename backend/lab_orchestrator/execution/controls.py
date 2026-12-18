@@ -1,13 +1,11 @@
 """Durable operator controls; mutations share the engine's transaction boundary."""
 
+from ..core.exceptions import ConflictError
+from ..persistence.models import Run, Step, Event, RecoveryCase, Command, Lock, Alarm
 import json
 from ..persistence.storage import encode
 
 TERMINAL_RUN_STATES = ("succeeded", "partial", "cancelled")
-
-
-class ConflictError(ValueError):
-    """The submitted state version or transition is no longer applicable."""
 
 
 class Controls:
@@ -27,9 +25,7 @@ class Controls:
                 raise ConflictError(
                     "State changed; refresh before submitting this action"
                 )
-        run = self.store.db.execute(
-            "SELECT * FROM runs WHERE scope_id=@scope_id"
-        ).fetchone()
+        run = self.store.db.one(Run, columns=(Run.id, Run.state))
         if not run:
             raise ConflictError("No batch has been submitted")
         return run
@@ -44,29 +40,28 @@ class Controls:
         Returns:
             int: 当前控制版本，没有相关事件时为 0。
         """
-        kinds = (
-            "run_submitted",
-            "operator_submitted",
-            "pause_requested",
-            "resume_requested",
-            "cancel_requested",
-            "run_terminated",
-            "alarm_acknowledged",
-            "recovery_resolved",
-            "recovery_device_verified",
-            "blocked",
-            "command_reconciled",
-            "run_succeeded",
-            "run_partial",
-            "run_cancelled",
-            "operator_recheck",
-            "scheduling_blocked",
+        return self.store.db.maximum(
+            Event, Event.seq, Event.kind.in_(self.VERSION_EVENTS)
         )
-        placeholders = ",".join("%s" for _ in kinds)
-        return self.store.db.execute(
-            f"SELECT COALESCE(MAX(seq),0) FROM events WHERE scope_id=@scope_id AND kind IN ({placeholders})",
-            kinds,
-        ).fetchone()[0]
+
+    VERSION_EVENTS = (
+        "run_submitted",
+        "operator_submitted",
+        "pause_requested",
+        "resume_requested",
+        "cancel_requested",
+        "run_terminated",
+        "alarm_acknowledged",
+        "recovery_resolved",
+        "recovery_device_verified",
+        "blocked",
+        "command_reconciled",
+        "run_succeeded",
+        "run_partial",
+        "run_cancelled",
+        "operator_recheck",
+        "scheduling_blocked",
+    )
 
     def pause(self, *, actor, expected_version=None):
         """
@@ -105,13 +100,9 @@ class Controls:
                 or self.store.meta("control_intent") == "cancel"
             ):
                 raise ConflictError("Only a paused or pausing batch may resume")
-            if db.execute(
-                "SELECT 1 FROM recovery_cases WHERE scope_id=@scope_id AND state='open'"
-            ).fetchone():
+            if db.one(RecoveryCase, RecoveryCase.state == "open"):
                 raise ConflictError("Resolve open recovery cases first")
-            if db.execute(
-                "SELECT 1 FROM steps WHERE scope_id=@scope_id AND state='blocked'"
-            ).fetchone():
+            if db.one(Step, Step.state == "blocked", columns=(Step.id,)):
                 raise ConflictError("Uncertain actions still hold resources")
             self.store.set_meta("control_intent", "run")
             self.store.set_meta("scheduling_blocked", False)
@@ -152,9 +143,7 @@ class Controls:
         """
         if self.store.meta("control_intent") != "cancel":
             self.store.set_meta("control_intent", "cancel")
-            db.execute(
-                "UPDATE steps SET state='cancelled' WHERE scope_id=@scope_id AND state='pending'"
-            )
+            db.change(Step, Step.state == "pending", state="cancelled")
             self.store.event(
                 self.now, "cancel_requested", run_id, {"actor": actor, "reason": reason}
             )
@@ -173,21 +162,31 @@ class Controls:
             if run["state"] not in TERMINAL_RUN_STATES:
                 self.store.set_meta("control_intent", "cancel")
                 self.store.set_meta("scheduling_blocked", False)
-                db.execute("UPDATE runs SET state='cancelled' WHERE scope_id=@scope_id")
-                db.execute(
-                    "UPDATE steps SET state='cancelled' WHERE scope_id=@scope_id AND state IN ('pending','dispatching','running','reconciling','blocked')"
+                db.change(Run, state="cancelled")
+                db.change(
+                    Step,
+                    Step.state.in_(
+                        ("pending", "dispatching", "running", "reconciling", "blocked")
+                    ),
+                    state="cancelled",
                 )
-                db.execute(
-                    "UPDATE commands SET state='cancelled',ended=%s,result=%s WHERE scope_id=@scope_id AND state IN ('dispatching','running','reconciling','blocked')",
-                    (self.now, encode({"outcome": "terminated"})),
+                db.change(
+                    Command,
+                    Command.state.in_(
+                        ("dispatching", "running", "reconciling", "blocked")
+                    ),
+                    state="cancelled",
+                    ended=self.now,
+                    result=encode({"outcome": "terminated"}),
                 )
-                db.execute("DELETE FROM locks WHERE scope_id=@scope_id")
-                db.execute(
-                    "UPDATE alarms SET state='resolved' WHERE scope_id=@scope_id AND state!='resolved'"
-                )
-                db.execute(
-                    "UPDATE recovery_cases SET state='resolved',decision='terminated',actor=%s WHERE scope_id=@scope_id AND state='open'",
-                    (actor,),
+                db.remove(Lock)
+                db.change(Alarm, Alarm.state != "resolved", state="resolved")
+                db.change(
+                    RecoveryCase,
+                    RecoveryCase.state == "open",
+                    state="resolved",
+                    decision="terminated",
+                    actor=actor,
                 )
                 self.store.event(
                     self.now, "run_terminated", run["id"], {"actor": actor}
@@ -216,9 +215,11 @@ class Controls:
             if not dependents:
                 break
             abandoned.update(dependents)
-        db.executemany(
-            "UPDATE steps SET state='abandoned' WHERE scope_id=@scope_id AND id=%s AND state='pending'",
-            [(item,) for item in sorted(abandoned - {step_id})],
+        db.change(
+            Step,
+            Step.state == "pending",
+            Step.id.in_(sorted(abandoned - {step_id})),
+            state="abandoned",
         )
 
     def acknowledge_alarm(self, command_id, *, actor, expected_version=None):
@@ -233,18 +234,12 @@ class Controls:
         """
         with self.store.transaction() as db:
             self._guard(actor, expected_version)
-            alarm = db.execute(
-                "SELECT * FROM alarms WHERE scope_id=@scope_id AND command_id=%s",
-                (command_id,),
-            ).fetchone()
+            alarm = db.one(Alarm, Alarm.command_id == command_id)
             if not alarm:
                 raise ValueError("Alarm not found")
             if alarm["state"] == "resolved":
                 raise ConflictError("Alarm is already resolved")
-            db.execute(
-                "UPDATE alarms SET state='acknowledged' WHERE scope_id=@scope_id AND command_id=%s",
-                (command_id,),
-            )
+            db.change(Alarm, Alarm.command_id == command_id, state="acknowledged")
             self.store.event(
                 self.now, "alarm_acknowledged", command_id, {"actor": actor}
             )
@@ -259,12 +254,7 @@ class Controls:
         Returns:
             tuple: 命令记录和解码后的步骤定义。
         """
-        command = db.execute(
-            """SELECT c.*,s.body FROM commands c JOIN steps s ON c.scope_id=s.scope_id AND c.step_id=s.id
-                 JOIN recovery_cases r ON r.scope_id=c.scope_id AND r.command_id=c.id
-                 WHERE c.scope_id=@scope_id AND c.id=%s AND c.state='blocked' AND r.state='open'""",
-            (command_id,),
-        ).fetchone()
+        command = db.blocked_command(command_id)
         if command is None:
             raise ConflictError("This recovery case is no longer open")
         return command, json.loads(command["body"])
@@ -346,22 +336,16 @@ class Controls:
         Returns:
             None: 无返回值。
         """
-        db.execute(
-            "UPDATE commands SET state=%s,ended=%s,result=%s WHERE scope_id=@scope_id AND id=%s",
-            (command_state, self.now, encode(result), command_id),
+        db.change(
+            Command,
+            Command.id == command_id,
+            state=command_state,
+            ended=self.now,
+            result=encode(result),
         )
-        db.execute(
-            "UPDATE steps SET state=%s WHERE scope_id=@scope_id AND id=%s",
-            (step_state, step_id),
-        )
-        db.execute(
-            "DELETE FROM locks WHERE scope_id=@scope_id AND command_id=%s",
-            (command_id,),
-        )
-        db.execute(
-            "UPDATE alarms SET state='resolved' WHERE scope_id=@scope_id AND command_id=%s",
-            (command_id,),
-        )
+        db.change(Step, Step.id == step_id, state=step_state)
+        db.remove(Lock, Lock.command_id == command_id)
+        db.change(Alarm, Alarm.command_id == command_id, state="resolved")
 
     def _record_recovery(self, db, command_id, decision, actor, reason, evidence):
         """
@@ -376,9 +360,14 @@ class Controls:
         Returns:
             None: 无返回值。
         """
-        db.execute(
-            "UPDATE recovery_cases SET state='resolved',decision=%s,actor=%s,reason=%s,evidence=%s WHERE scope_id=@scope_id AND command_id=%s",
-            (decision, actor, reason, encode(evidence), command_id),
+        db.change(
+            RecoveryCase,
+            RecoveryCase.command_id == command_id,
+            state="resolved",
+            decision=decision,
+            actor=actor,
+            reason=reason,
+            evidence=encode(evidence),
         )
         self.store.event(
             self.now,

@@ -1,12 +1,12 @@
 <script setup>
 import { computed, nextTick, ref } from 'vue';
 import {
-    appearance, branchControls, closingControls, endId,
+    branchControls, closingControls, endId,
     openingControls, paletteDragType, rowDragType, startId
-} from '../flow-steps.js';
+} from '../utils/flow-steps.js';
 
 const props = defineProps({
-    operations: Array, selected: String, working: Boolean, stepLabel: Function, deviceLabel: Function
+    operations: Array, selected: String, working: Boolean, actionIcon: Function, stepLabel: Function, deviceLabel: Function
 });
 const emit = defineEmits(['select', 'add', 'reorder', 'action']);
 const list = ref(null);
@@ -20,7 +20,7 @@ const rows = computed(() => {
         const result = {
             ...item, depth: Math.min(depth, 8),
             title: props.stepLabel(item),
-            icon: item.control ? ['⋮', 'control'] : appearance(item.capability)
+            icon: item.control ? ['⋮', 'control'] : props.actionIcon(item.capability)
         };
         if (openingControls.has(item.control) || branchControls.has(item.control)) depth++;
         return result;

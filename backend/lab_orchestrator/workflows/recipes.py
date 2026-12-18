@@ -3,29 +3,15 @@
 import copy
 from collections import Counter
 import math
-from pathlib import Path
 import re
-from uuid import uuid4
 
+from ..devices.catalog import catalog
 from .recipe_program import MAX_ACTIONS, expand_program, parse_program, validate_control
-from .validation import require, index, require_available_route, validate
+from .validation import require, index, validate
 
 TRANSPORT_CAPABILITY = "plate.transport"
 NEXT_DEVICE = "$next"
 FINAL_LOCATION = "$final"
-LABELS = {
-    TRANSPORT_CAPABILITY: ("机械臂转运", "", 2),
-    "identity.scan": ("扫码", "SIM_SCAN_V1", 1),
-    "liquid.transfer": ("移液", "SIM_PIPETTE_V1", 8),
-    "plate.seal": ("封膜", "SIM_SEAL_V1", 4),
-    "plate.peel": ("撕膜", "SIM_PEEL_V1", 4),
-    "plate.shake": ("振荡", "SIM_SHAKE_V1", 6),
-    "plate.centrifuge": ("离心（动作模拟）", "SIM_CENTRIFUGE_V1", 8),
-    "fluorescence.measure": ("荧光检测", "SIM_MEASURE_V1", 5),
-    "storage.store": ("入库确认", "SIM_STORE_V1", 1),
-    "storage.retrieve": ("出库确认", "SIM_RETRIEVE_V1", 1),
-    "stack.present": ("耗材出板", "SIM_PRESENT_V1", 1),
-}
 
 
 def operation_catalog(cell):
@@ -43,14 +29,14 @@ def operation_catalog(cell):
         for device in cell["devices"]
         for action in device.get("custom_actions", [])
     }
+    directory = catalog()
     result = []
     for cap in sorted(
         capabilities,
         key=lambda cap: (cap != TRANSPORT_CAPABILITY, cap in custom_names, cap),
     ):
-        label, method, duration = LABELS.get(
-            cap, (custom_names.get(cap, cap), "SIM_METHOD_V1", 1)
-        )
+        action = directory.actions.get(cap, directory.custom_appearance)
+        duration = action.get("estimated_duration_s", 1)
         devices = [
             d["id"]
             for d in cell["devices"]
@@ -62,8 +48,10 @@ def operation_catalog(cell):
         result.append(
             {
                 "capability": cap,
-                "label": label,
-                "method_id": method,
+                "label": action.get("label", custom_names.get(cap, cap)),
+                "method_id": action.get("method_id", "SIM_METHOD_V1"),
+                "icon": action["icon"],
+                "tone": action["tone"],
                 "estimated_duration_s": duration,
                 "timeout_s": duration + 10,
                 "devices": devices,
@@ -398,7 +386,11 @@ def _compile(cell, recipe):
             candidates = process_candidates(op, plate, reachable | {current})
             targets = {slot["id"] for slot in candidates}
             if current not in targets:
-                label = LABELS.get(op["capability"], (op["capability"],))[0]
+                label = (
+                    catalog()
+                    .actions.get(op["capability"], {})
+                    .get("label", op["capability"])
+                )
                 target_text = "、".join(sorted(targets))
                 raise ValueError(
                     f"样品板 {plate['id']} 的 {label}步骤（{op['id']}）：当前在 {current}，"
@@ -439,89 +431,3 @@ def _compile(cell, recipe):
     }
     validate(cell, workflow)
     return workflow
-
-
-def preview_recipe(cell, recipe):
-    """
-    使用隔离的临时表和无故障模拟设备预演实际调度过程。
-    Args:
-        cell (dict): 工作站的设备、板位、资源和转运配置。
-        recipe (dict): 包含样品板和动作序列的流程模板。
-    Returns:
-        dict: 编译后的工作流、模拟时间线和统计摘要。
-    """
-    from ..persistence.database import preview_tables
-    from ..execution.engine import Engine
-    from ..devices.drivers import DeviceRouter, default_registry
-
-    flow = compile_recipe(cell, recipe)
-    require_available_route(cell, flow)
-    definitions = {s["id"]: s for s in flow["steps"]}
-    directory = Path("preview") / uuid4().hex
-    with preview_tables():
-        simulator = DeviceRouter(cell, directory / "devices", default_registry())
-        engine = None
-        try:
-            engine = Engine(cell, directory / "runtime", simulator)
-            engine.submit(flow, "preview")
-            now = 0.0
-            for _ in range(len(flow["steps"]) + 1):
-                engine.tick(now)
-                commands = engine.store.db.execute(
-                    "SELECT * FROM commands WHERE scope_id=@scope_id ORDER BY started,step_id"
-                ).fetchall()
-                if (
-                    engine.store.db.execute(
-                        "SELECT state FROM runs WHERE scope_id=@scope_id"
-                    ).fetchone()[0]
-                    == "succeeded"
-                ):
-                    flow = engine.workflow()
-                    definitions = {step["id"]: step for step in flow["steps"]}
-                    timeline = [
-                        {
-                            "step_id": c["step_id"],
-                            "device_id": definitions[c["step_id"]]["device_id"],
-                            "plate_id": definitions[c["step_id"]]["plate_id"],
-                            "started": c["started"],
-                            "ended": c["ended"],
-                        }
-                        for c in commands
-                    ]
-                    return {
-                        "workflow": flow,
-                        "timeline": timeline,
-                        "summary": {
-                            "plates": len(flow["plates"]),
-                            "operations": len(recipe["operations"]),
-                            "processes": sum(
-                                s["kind"] == "process" for s in flow["steps"]
-                            ),
-                            "steps": len(flow["steps"]),
-                            "transports": sum(
-                                s["kind"] == "transport" for s in flow["steps"]
-                            ),
-                            "duration_s": now,
-                        },
-                    }
-                active = [c for c in commands if c["state"] == "running"]
-                require(
-                    active,
-                    "流程预演发生资源或板位阻塞；请调整起止位置、步骤顺序，或改为逐板执行",
-                )
-                # Skip idle ticks but preserve the console's one-second dispatch cadence.
-                now = max(
-                    now + 1,
-                    math.ceil(
-                        min(
-                            c["started"]
-                            + definitions[c["step_id"]]["estimated_duration_s"]
-                            for c in active
-                        )
-                    ),
-                )
-            raise ValueError("流程预演未能完成")
-        finally:
-            if engine:
-                engine.close()
-            simulator.close()

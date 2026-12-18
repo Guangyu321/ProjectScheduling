@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue';
-import { stateLabel } from '../labels.js';
+import { stateLabel } from '../utils/labels.js';
 
 const props = defineProps({ state: Object });
 const dialog = ref(null);

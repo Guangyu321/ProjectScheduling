@@ -1,7 +1,6 @@
 """Durable submit/query adapter for the simulated device-author interface."""
 
 import copy
-import json
 import math
 from queue import Empty, Queue
 from threading import Event
@@ -9,7 +8,8 @@ from threading import Event
 from .driver_base import CommonStatus, finite_time
 from .registry import create_device
 from ..simulator import Simulator
-from ...persistence.storage import digest, encode
+from ...bindings import open_device_ledger
+from ...core.serialization import digest
 
 
 class DriverAdapter(Simulator):
@@ -20,13 +20,14 @@ class DriverAdapter(Simulator):
     restart is unknown, never a reason to repeat a device action.
     """
 
-    def __init__(self, config, path, device=None):
+    def __init__(self, config, path, device=None, *, ledger_factory=open_device_ledger):
         """
         创建仅用于模拟的驱动适配器，核对设备标识并初始化设备和命令账本。
         Args:
             config (dict): 含设备标识、类型和能力列表的配置。
             path (str 或 Path): 用于区分数据库记录范围的逻辑路径。
             device (DriverBase 或 None): 注入的模拟设备，缺省时根据配置创建，默认为 None。
+            ledger_factory (Callable): 按逻辑路径创建设备命令账本，实例关闭时释放，默认为 open_device_ledger。
         Returns:
             None: 无返回值。
         """
@@ -36,13 +37,15 @@ class DriverAdapter(Simulator):
         self._completions = Queue()
         self._pending = set()
         self._now = 0.0
-        self.db = None
+        self.ledger = None
         try:
             if self.device.device_name != self.config["id"]:
                 raise ValueError("Driver instance does not match configured device")
             if self.device.simulation_only is not True:
                 raise ValueError("This adapter supports simulation only")
-            super().__init__(path, faults=self.config.get("faults"))
+            super().__init__(
+                path, faults=self.config.get("faults"), ledger_factory=ledger_factory
+            )
             if self.device.init_driver(self.device.device_name) is not True:
                 raise RuntimeError("Device initialization failed")
             self._refresh_status()
@@ -72,6 +75,7 @@ class DriverAdapter(Simulator):
         Returns:
             Callable: 接收一份完成凭据并将其放入队列的函数。
         """
+
         def completed(evidence):
             """
             复制完成凭据并入队，忽略适配器关闭后到达的回调。
@@ -95,7 +99,7 @@ class DriverAdapter(Simulator):
         """
         核对命令的结束时间、步骤和样品板标识以及动作特有的结果。
         Args:
-            command (Row): 从账本读取的命令记录。
+            command (dict): 从账本读取的命令记录。
             evidence (object): 待验证的设备回调内容。
         Returns:
             bool: 成功凭据满足该命令的校验要求时为 True。
@@ -105,7 +109,7 @@ class DriverAdapter(Simulator):
         ended = evidence.get("ended")
         if not finite_time(ended) or ended < command["started"]:
             return False
-        step = json.loads(command["body"])
+        step = command["step"]
         result = evidence.get("result")
         if not isinstance(result, dict):
             return False
@@ -149,58 +153,19 @@ class DriverAdapter(Simulator):
                 command_id, evidence = self._completions.get_nowait()
             except Empty:
                 break
-            command = self.db.execute(
-                "SELECT * FROM driver_commands WHERE scope_id=@scope_id AND id=%s",
-                (command_id,),
-            ).fetchone()
-            if (
-                command is None
-                or self.db.execute(
-                    "SELECT 1 FROM actions WHERE scope_id=@scope_id AND id=%s",
-                    (command_id,),
-                ).fetchone()
-            ):
+            command = self.ledger.command(command_id)
+            if command is None or self.ledger.action(command_id) is not None:
                 continue
-            # Validate with the actual persistence serializer before consuming
-            # this completion. Format errors must become durable uncertainty,
-            # not leave a dequeued callback looking like an active operation.
-            serialized = None
             try:
-                if self._valid_evidence(command, evidence):
-                    serialized = encode(evidence["result"])
-                    serialized.encode("utf-8")
-            except (
-                ValueError,
-                TypeError,
-                KeyError,
-                OverflowError,
-                RecursionError,
-                UnicodeError,
-            ):
-                serialized = None
-            with self.db:
-                if serialized is not None:
-                    self.db.execute(
-                        "INSERT INTO actions VALUES(@scope_id,%s,%s,%s,%s,%s,%s,%s)",
-                        (
-                            command_id,
-                            command["payload_hash"],
-                            command["step_id"],
-                            command["started"],
-                            float(evidence["ended"]),
-                            command["fault"],
-                            serialized,
-                        ),
-                    )
-                    self.db.execute(
-                        "UPDATE driver_commands SET outcome='succeeded' WHERE scope_id=@scope_id AND id=%s",
-                        (command_id,),
-                    )
-                else:
-                    self.db.execute(
-                        "UPDATE driver_commands SET outcome='unknown' WHERE scope_id=@scope_id AND id=%s",
-                        (command_id,),
-                    )
+                valid = self._valid_evidence(command, evidence)
+            except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                valid = False
+            if valid:
+                self.ledger.complete(
+                    command, float(evidence["ended"]), evidence["result"]
+                )
+            else:
+                self.ledger.mark_unknown(command_id)
             self._pending.discard(command_id)
 
     def _refresh_status(self):
@@ -211,23 +176,7 @@ class DriverAdapter(Simulator):
         Returns:
             None: 无返回值。
         """
-        unknown = (
-            self.db.execute(
-                "SELECT 1 FROM actions WHERE scope_id=@scope_id AND fault='unknown' LIMIT 1"
-            ).fetchone()
-            is not None
-        )
-        busy = (
-            self.db.execute(
-                "SELECT 1 FROM actions WHERE scope_id=@scope_id AND fault!='unknown' AND ended>%s LIMIT 1",
-                (self._now,),
-            ).fetchone()
-            is not None
-        )
-        unfinished = self.db.execute(
-            """SELECT c.id,c.outcome FROM driver_commands c
-            LEFT JOIN actions a ON a.scope_id=c.scope_id AND a.id=c.id WHERE c.scope_id=@scope_id AND a.id IS NULL"""
-        ).fetchall()
+        unknown, busy, unfinished = self.ledger.status(self._now)
         for row in unfinished:
             if row["outcome"] == "unknown" or row["id"] not in self._pending:
                 unknown = True
@@ -256,13 +205,9 @@ class DriverAdapter(Simulator):
         step = copy.deepcopy(step)
         payload_hash = digest(step)
         self._drain()
-        prior = self.db.execute(
-            """SELECT payload_hash FROM actions WHERE scope_id=@scope_id AND id=%s
-            UNION ALL SELECT payload_hash FROM driver_commands WHERE scope_id=@scope_id AND id=%s""",
-            (command_id, command_id),
-        ).fetchall()
+        prior = self.ledger.command_hashes(command_id)
         if prior:
-            if any(row["payload_hash"] != payload_hash for row in prior):
+            if any(value != payload_hash for value in prior):
                 raise ValueError("Command id payload conflict")
             return self.query(command_id, now)
         params = {
@@ -272,35 +217,15 @@ class DriverAdapter(Simulator):
             "now": now,
         }
         self.device.validate_task(params)
-        previous = self.db.execute(
-            """SELECT 1 FROM actions WHERE scope_id=@scope_id AND step_id=%s
-            UNION ALL SELECT 1 FROM driver_commands WHERE scope_id=@scope_id AND step_id=%s LIMIT 1""",
-            (step["id"], step["id"]),
-        ).fetchone()
+        previous = self.ledger.attempted(step["id"])
         fault = "" if previous else self.faults.get(step["id"], "")
-        with self.db:
-            self.db.execute(
-                "INSERT INTO driver_commands VALUES(@scope_id,%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    command_id,
-                    payload_hash,
-                    step["id"],
-                    now,
-                    encode(step),
-                    fault,
-                    "pending",
-                ),
-            )
+        self.ledger.start_command(command_id, payload_hash, step, now, fault)
         self._pending.add(command_id)
         try:
             self.device.do_task(params, self._callback(command_id))
         except Exception:
             self._pending.discard(command_id)
-            with self.db:
-                self.db.execute(
-                    "UPDATE driver_commands SET outcome='unknown' WHERE scope_id=@scope_id AND id=%s",
-                    (command_id,),
-                )
+            self.ledger.mark_unknown(command_id)
             self._drain()
             self._refresh_status()
             raise
@@ -321,15 +246,11 @@ class DriverAdapter(Simulator):
         """
         self._check_open(now)
         self._drain()
-        if self.db.execute(
-            "SELECT 1 FROM actions WHERE scope_id=@scope_id AND id=%s", (command_id,)
-        ).fetchone():
-            result = super().query(command_id, now)
+        action = self.ledger.action(command_id)
+        if action is not None:
+            result = self._action_result(action, now)
         else:
-            row = self.db.execute(
-                "SELECT outcome,fault FROM driver_commands WHERE scope_id=@scope_id AND id=%s",
-                (command_id,),
-            ).fetchone()
+            row = self.ledger.command(command_id)
             running = (
                 row is not None
                 and row["outcome"] == "pending"
@@ -383,9 +304,7 @@ class DriverAdapter(Simulator):
         """
         if self._closed_event.is_set():
             raise RuntimeError("Driver adapter is closed")
-        return self.db.execute(
-            "SELECT COUNT(*) FROM (SELECT id FROM actions WHERE scope_id=@scope_id UNION SELECT id FROM driver_commands WHERE scope_id=@scope_id) AS all_commands"
-        ).fetchone()[0]
+        return self.ledger.command_count()
 
     def close(self):
         """

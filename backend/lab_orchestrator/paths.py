@@ -1,9 +1,7 @@
-"""Repository paths anchored here so moving feature modules cannot move run data."""
+"""Keep the original module path and core.paths bound to the same settings."""
 
-from pathlib import Path
+import sys
 
-PACKAGE_ROOT = Path(__file__).resolve().parent
-BACKEND_ROOT = PACKAGE_ROOT.parent
-PROJECT_ROOT = BACKEND_ROOT.parent
-EXAMPLES_DIR = BACKEND_ROOT / "examples"
-DEFAULT_DATA_DIR = PROJECT_ROOT / ".runtime" / "console"
+from .core import paths
+
+sys.modules[__name__] = paths

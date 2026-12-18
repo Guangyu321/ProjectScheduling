@@ -53,8 +53,12 @@ python serve.py --port 5180 --api-base http://127.0.0.1:8766
 ## 代码目录
 
 - `src/App.vue` 提供导航、运行控制与工作站状态。
-- `src/components/` 包含流程编排、预演时间线、运行与调度视图、报警恢复和表单。
-- `src/useStation.js` 管理状态轮询、重连和控制操作。HTTP 请求集中在 `src/api.js`。
+- `src/views/` 包含运行与调度、设备管理、单机调试、流程编排、报警恢复和记录查询页面。
+- `src/components/` 包含时间线、弹窗、步骤列表和可复用表单。
+- `src/utils/` 提供显示标签、流程节点定义和模板处理函数。
+- `src/composables/useStation.js` 首次通过 HTTP 加载工作站，再用 WebSocket 接收状态和增量事件。HTTP 控制操作后重新同步游标。连接失败或连续 30 秒没有收到消息时恢复每秒一次的 HTTP 查询，重连间隔从 1 秒逐步增加至最多 30 秒。悬停连接状态可查看当前同步方式。
+- `src/views/WorkflowComposer.vue` 组装流程编辑器。每个实例独立使用 `useDraft` 管理草稿同步，`useWorkflow` 编辑节点，`useRecipe` 管理模板和运行快照，`usePreview` 处理校验、预览及文件导入导出，`useSimulation` 管理模拟流程。
+- `src/api/client.js` 负责请求、控制令牌和错误信息。`devices.js`、`recipes.js` 和 `batches.js` 分别维护设备、流程和批次接口。
 - `public/` 保存现有界面样式。Vite 构建时将它们复制到 `dist/`。
 - `electron/main.cjs` 负责桌面窗口和本机 API 转发。
 
@@ -64,6 +68,7 @@ python serve.py --port 5180 --api-base http://127.0.0.1:8766
 
 ```powershell
 npm.cmd run build
+node --test tests/*.test.mjs
 python -m unittest discover -s tests -p test_frontend.py -v
 $env:RUN_LEGACY_SMOKE = '1'
 node tests/browser-flexible.cjs
@@ -71,3 +76,14 @@ node tests/electron-smoke.cjs
 ```
 
 浏览器验收使用 Playwright 和 Chrome，Electron 验收使用 Playwright 和项目安装的 Electron。可通过 `NODE_PATH` 指定 Playwright 所在的 `node_modules`，通过 `PYTHON` 指定 Python 可执行文件。两个验收脚本用独立数据目录创建模拟批次，截图位于项目根目录的 `.runtime/`。
+
+## 验证并行操作
+
+工作站有运行中的批次时，在「运行总览」点击「加入并行批次」。创建后可用上方下拉框切换当前批次。切换会同步到本工作站的其他客户端，提交旧批次的控制表单前请再次核对批次编号。报警中心也提供批次切换。
+
+在已配置好 Playwright 和独立测试数据库的前端终端运行以下命令。此项测试会启动独立的本地前后端并提交两个模拟批次。
+
+```powershell
+$env:RUN_PARALLEL_SMOKE = '1'
+try { node tests/browser-flexible.cjs } finally { Remove-Item Env:RUN_PARALLEL_SMOKE }
+```

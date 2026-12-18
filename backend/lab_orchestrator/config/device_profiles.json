@@ -1,0 +1,259 @@
+{
+  "robot": {
+    "name": "机械臂",
+    "category": "转运",
+    "model": "SIM-ROBOT",
+    "version": "1.0",
+    "icon": "R",
+    "tone": "transport",
+    "actions": {
+      "plate.transport": {
+        "label": "机械臂转运",
+        "method_id": "",
+        "estimated_duration_s": 2,
+        "debug_label": "模拟转运",
+        "debug_method": ""
+      }
+    }
+  },
+  "liquid_handler": {
+    "name": "移液站",
+    "category": "液体处理",
+    "model": "SIM-LIQUID-HANDLER",
+    "version": "1.0",
+    "icon": "P",
+    "tone": "transfer",
+    "prefix": "liquid_handler",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true
+    ],
+    "actions": {
+      "liquid.transfer": {
+        "label": "移液",
+        "method_id": "SIM_PIPETTE_V1",
+        "estimated_duration_s": 8,
+        "debug_label": "模拟移液",
+        "debug_method": "TRANSFER-DEMO"
+      }
+    }
+  },
+  "sealer": {
+    "name": "封膜机",
+    "category": "封膜",
+    "model": "SIM-SEALER",
+    "version": "1.0",
+    "icon": "F",
+    "tone": "seal",
+    "prefix": "sealer",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true
+    ],
+    "actions": {
+      "plate.seal": {
+        "label": "封膜",
+        "method_id": "SIM_SEAL_V1",
+        "estimated_duration_s": 4,
+        "debug_label": "模拟封膜",
+        "debug_method": ""
+      }
+    }
+  },
+  "peeler": {
+    "name": "撕膜机",
+    "category": "撕膜",
+    "model": "SIM-PEELER",
+    "version": "1.0",
+    "icon": "D",
+    "tone": "seal",
+    "prefix": "peeler",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true
+    ],
+    "actions": {
+      "plate.peel": {
+        "label": "撕膜",
+        "method_id": "SIM_PEEL_V1",
+        "estimated_duration_s": 4,
+        "debug_label": "模拟撕膜",
+        "debug_method": ""
+      }
+    }
+  },
+  "shaker": {
+    "name": "振荡器",
+    "category": "振荡",
+    "model": "SIM-SHAKER",
+    "version": "1.0",
+    "icon": "V",
+    "tone": "shake",
+    "prefix": "shaker",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true
+    ],
+    "actions": {
+      "plate.shake": {
+        "label": "振荡",
+        "method_id": "SIM_SHAKE_V1",
+        "estimated_duration_s": 6,
+        "debug_label": "模拟振荡",
+        "debug_method": "SHAKE-DEMO"
+      }
+    }
+  },
+  "fridge": {
+    "name": "冰箱",
+    "category": "存储",
+    "model": "SIM-FRIDGE",
+    "version": "1.0",
+    "icon": "I",
+    "tone": "storage",
+    "prefix": "fridge",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true,
+      true
+    ],
+    "actions": {
+      "storage.store": {
+        "label": "入库确认",
+        "method_id": "SIM_STORE_V1",
+        "estimated_duration_s": 1,
+        "debug_label": "模拟存入",
+        "debug_method": ""
+      },
+      "storage.retrieve": {
+        "label": "出库确认",
+        "method_id": "SIM_RETRIEVE_V1",
+        "estimated_duration_s": 1,
+        "debug_label": "模拟取出",
+        "debug_method": "",
+        "icon": "O"
+      }
+    }
+  },
+  "stack": {
+    "name": "耗材堆栈",
+    "category": "耗材供给",
+    "model": "SIM-STACK",
+    "version": "1.0",
+    "icon": "B",
+    "tone": "stack",
+    "prefix": "stack",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true,
+      true
+    ],
+    "actions": {
+      "stack.present": {
+        "label": "耗材出板",
+        "method_id": "SIM_PRESENT_V1",
+        "estimated_duration_s": 1,
+        "debug_label": "模拟供板",
+        "debug_method": ""
+      }
+    }
+  },
+  "fluorometer": {
+    "name": "荧光检测仪",
+    "category": "检测",
+    "model": "SIM-FLUOROMETER",
+    "version": "1.0",
+    "icon": "M",
+    "tone": "measure",
+    "prefix": "reader",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true
+    ],
+    "actions": {
+      "fluorescence.measure": {
+        "label": "荧光检测",
+        "method_id": "SIM_MEASURE_V1",
+        "estimated_duration_s": 5,
+        "debug_label": "模拟荧光读数",
+        "debug_method": "READ-DEMO"
+      }
+    }
+  },
+  "centrifuge": {
+    "name": "离心机",
+    "category": "离心",
+    "model": "SIM-CENTRIFUGE",
+    "version": "1.0",
+    "icon": "C",
+    "tone": "centrifuge",
+    "prefix": "centrifuge",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true,
+      true
+    ],
+    "actions": {
+      "plate.centrifuge": {
+        "label": "离心（动作模拟）",
+        "method_id": "SIM_CENTRIFUGE_V1",
+        "estimated_duration_s": 8,
+        "debug_label": "模拟离心",
+        "debug_method": "SPIN-DEMO"
+      }
+    }
+  },
+  "scanner": {
+    "name": "扫码器",
+    "category": "身份识别",
+    "model": "SIM-SCANNER",
+    "version": "1.0",
+    "icon": "S",
+    "tone": "scan",
+    "prefix": "scanner",
+    "plate_types": [
+      "SIM_96"
+    ],
+    "reachable_slots": [
+      true
+    ],
+    "actions": {
+      "identity.scan": {
+        "label": "扫码",
+        "method_id": "SIM_SCAN_V1",
+        "estimated_duration_s": 1,
+        "debug_label": "模拟扫码",
+        "debug_method": ""
+      }
+    }
+  },
+  "custom": {
+    "name": "自定义模拟设备",
+    "category": "自定义",
+    "model": "SIM-CUSTOM",
+    "version": "1.0",
+    "icon": "·",
+    "tone": "stack",
+    "prefix": "custom",
+    "reachable_slots": [
+      true
+    ],
+    "actions": {}
+  }
+}

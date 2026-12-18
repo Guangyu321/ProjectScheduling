@@ -47,6 +47,7 @@ class LocalHTTPServer(ThreadingHTTPServer):
 
 def create_server(port=5173, api_base=DEFAULT_API):
     api_base = validate_api_base(api_base)
+    ws_base = ("wss" if urlsplit(api_base).scheme == "https" else "ws") + "://" + urlsplit(api_base).netloc
     if not (DIST / "index.html").is_file():
         raise FileNotFoundError("Vue 构建文件不存在，请在 frontend 目录先运行 npm run build。")
     files = {
@@ -73,7 +74,7 @@ def create_server(port=5173, api_base=DEFAULT_API):
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                f"img-src 'self' data:; connect-src 'self' {api_base}; frame-ancestors 'none'; base-uri 'self'",
+                f"img-src 'self' data:; connect-src 'self' {api_base} {ws_base}; frame-ancestors 'none'; base-uri 'self'",
             )
             self.end_headers()
             if self.command != "HEAD":

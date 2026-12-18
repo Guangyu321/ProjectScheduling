@@ -1,8 +1,23 @@
 """Laboratory orchestration simulation kernel. No real-device support."""
 
-from .execution.engine import Engine
 from .devices.simulator import Simulator
 from .workflows.validation import validate
+
+
+def __getattr__(name):
+    # Importing a standalone driver or the compiler must not load SQLAlchemy.
+    """
+    按需加载包级公开的执行引擎，访问未知名称时抛出 AttributeError。
+    Args:
+        name (str): 请求的包属性名，仅支持 Engine。
+    Returns:
+        type[Engine]: 执行引擎类。
+    """
+    if name == "Engine":
+        from .execution.engine import Engine
+
+        return Engine
+    raise AttributeError(name)
 
 
 def run_demo(output_dir, faults=None):
@@ -14,7 +29,7 @@ def run_demo(output_dir, faults=None):
     Returns:
         dict: 模拟结束或阻塞时的批次快照。
     """
-    from .demos.simulation import run_demo as execute
+    from .simulations.simulation import run_demo as execute
 
     return execute(output_dir, faults=faults)
 

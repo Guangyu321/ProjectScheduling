@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue';
-import { stateLabel } from '../labels.js';
+import { stateLabel } from '../utils/labels.js';
 
 const props = defineProps({ action: Object, catalog: Array, workcell: Object, devices: Array,
     locations: Array, disabled: Boolean, creating: Boolean });

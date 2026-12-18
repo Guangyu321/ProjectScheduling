@@ -1,12 +1,13 @@
 """Explicit device plugins and durable per-command device routing."""
 
+from functools import partial
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 import copy
 import hashlib
-from ..persistence.database import Database
+from ..bindings import open_routes, open_device_ledger
 from .driver.adapter import DriverAdapter
-from ..persistence.storage import digest
+from ..core.serialization import digest
 
 
 @runtime_checkable
@@ -26,6 +27,7 @@ class DeviceDriver(Protocol):
             dict: 驱动名称、支持的功能和限制。
         """
         ...
+
     def health(self) -> dict:
         """
         声明驱动应提供的健康状态查询接口。
@@ -35,6 +37,7 @@ class DeviceDriver(Protocol):
             dict: 设备在线状态及相关诊断信息。
         """
         ...
+
     def submit(self, command_id: str, step: dict, now: float) -> dict:
         """
         声明驱动接收命令的接口，完成结果由查询接口确认。
@@ -46,6 +49,7 @@ class DeviceDriver(Protocol):
             dict: 命令的受理状态。
         """
         ...
+
     def query(self, command_id: str, now: float) -> dict:
         """
         声明按原命令标识查询执行结果的接口。
@@ -56,6 +60,7 @@ class DeviceDriver(Protocol):
             dict: 命令状态为 running、succeeded 或 unknown，成功时附带结束时间和结果。
         """
         ...
+
     def close(self) -> None:
         """
         声明释放驱动连接和相关资源的接口。
@@ -96,6 +101,27 @@ class DriverRegistry:
             raise ValueError("Driver key must be unique and factory must be callable")
         self._factories[key] = factory
 
+    def register_managed(self, key, factory, *, policy=None):
+        """
+        注册由独立线程维护心跳并限制调用时长的 SDK 驱动工厂。
+        Args:
+            key (str): 唯一驱动注册键。
+            factory (Callable): 接收设备配置及状态路径并返回驱动实例的工厂。
+            policy (LinkPolicy 或 None): 心跳、调用超时与重连策略，缺省时使用默认策略，默认为 None。
+        Returns:
+            None: 无返回值。
+        """
+        from .managed import LinkPolicy, ManagedDriver
+
+        if not callable(factory):
+            raise ValueError("Driver factory must be callable")
+        policy = LinkPolicy() if policy is None else policy
+        if not isinstance(policy, LinkPolicy):
+            raise ValueError("Invalid link policy")
+        self.register(
+            key, lambda config, path: ManagedDriver(factory, config, path, policy)
+        )
+
     def create(self, key, config, path):
         """
         使用已注册的工厂创建驱动并检查其是否符合设备协议。
@@ -126,23 +152,27 @@ class DriverRegistry:
         return sorted(self._factories)
 
 
-def default_registry():
+def default_registry(*, ledger_factory=open_device_ledger):
     """
     创建包含模拟驱动适配器的默认注册表。
     Args:
-        无。
+        ledger_factory (Callable): 按设备路径创建独立命令账本，默认为 open_device_ledger。
     Returns:
         DriverRegistry: 已注册 simulated 工厂的实例。
     """
     registry = DriverRegistry()
-    registry.register("simulated", DriverAdapter)
+    registry.register(
+        "simulated", partial(DriverAdapter, ledger_factory=ledger_factory)
+    )
     return registry
 
 
 class DeviceRouter:
     """Persist routing before sending so a restart queries the original device."""
 
-    def __init__(self, workcell, state_dir, registry, faults=None):
+    def __init__(
+        self, workcell, state_dir, registry, faults=None, *, route_factory=open_routes
+    ):
         """
         打开命令路由表并为工作站中的每台设备创建独立驱动。
         Args:
@@ -150,6 +180,7 @@ class DeviceRouter:
             state_dir (str 或 Path): 路由表和各设备账本共用的逻辑根目录。
             registry (DriverRegistry): 按驱动键创建实例的注册表。
             faults (dict 或 None): 步骤标识到 lost_ack 或 unknown 的映射，省略时不注入故障，默认为 None。
+            route_factory (Callable): 按逻辑路径创建路由账本，实例关闭时释放，默认为 open_routes。
         Returns:
             None: 无返回值。
         """
@@ -157,9 +188,9 @@ class DeviceRouter:
         self.path = directory / "routes"
         self.drivers = {}
         self.config = copy.deepcopy(workcell)
-        self.db = None
+        self.routes = None
         try:
-            self.db = Database(self.path, ("routes",))
+            self.routes = route_factory(self.path)
             for config in self.config["devices"]:
                 key = config["id"]
                 if key in self.drivers:
@@ -214,20 +245,7 @@ class DeviceRouter:
         device_id = step["device_id"]
         if device_id not in self.drivers:
             raise ValueError("Unregistered device")
-        payload_hash = digest(step)
-        with self.db:
-            prior = self.db.execute(
-                "SELECT * FROM routes WHERE scope_id=@scope_id AND id=%s", (command_id,)
-            ).fetchone()
-            if prior and (
-                prior["device_id"] != device_id or prior["payload_hash"] != payload_hash
-            ):
-                raise ValueError("Command routing identity conflict")
-            if not prior:
-                self.db.execute(
-                    "INSERT INTO routes VALUES(@scope_id,%s,%s,%s)",
-                    (command_id, device_id, payload_hash),
-                )
+        self.routes.bind(command_id, device_id, digest(step))
         return self.drivers[device_id].submit(command_id, step, now)
 
     def query(self, command_id, now):
@@ -239,13 +257,10 @@ class DeviceRouter:
         Returns:
             dict: 命令状态为 running、succeeded 或 unknown，成功时附带结束时间和结果。
         """
-        row = self.db.execute(
-            "SELECT device_id FROM routes WHERE scope_id=@scope_id AND id=%s",
-            (command_id,),
-        ).fetchone()
-        if not row:
+        device_id = self.routes.lookup(command_id)
+        if device_id is None:
             return {"state": "unknown"}
-        return self.drivers[row["device_id"]].query(command_id, now)
+        return self.drivers[device_id].query(command_id, now)
 
     def execution_count(self):
         """
@@ -268,6 +283,6 @@ class DeviceRouter:
         for driver in self.drivers.values():
             driver.close()
         self.drivers = {}
-        if self.db is not None:
-            self.db.close()
-            self.db = None
+        if self.routes is not None:
+            self.routes.close()
+            self.routes = None

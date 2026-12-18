@@ -2,7 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue';
 
 defineProps({ messages: { type: Array, required: true } });
-const emit = defineEmits(['clear', 'remove']);
+const emit = defineEmits(['clear', 'remove', 'check']);
 const expanded = ref(false);
 const panel = ref(null);
 
@@ -36,7 +36,14 @@ onUnmounted(() => document.removeEventListener('click', closeOnOutsideClick, tru
             <div aria-live="polite" aria-relevant="additions text">
                 <ul v-if="messages.length" role="list" class="flow-notices-list" aria-labelledby="flow-notices-list-title">
                     <li v-for="message in messages" :key="message.id" :class="{ error: message.error }">
-                        <span class="flow-notice-text">{{ message.text }}</span>
+                        <span class="flow-notice-text">
+                            {{ message.text }}
+                            <strong v-if="message.result" class="request-result">{{ message.result }}</strong>
+                        </span>
+                        <button v-if="message.requestId" type="button" class="request-check"
+                            :disabled="message.checking" @click="emit('check', message)">
+                            {{ message.checking ? '查询中' : '查询结果' }}
+                        </button>
                         <button type="button" class="flow-notices-action" aria-label="删除提示" title="删除提示"
                             @click="emit('remove', message.id)"><span aria-hidden="true">×</span></button>
                     </li>
@@ -108,7 +115,11 @@ onUnmounted(() => document.removeEventListener('click', closeOnOutsideClick, tru
 }
 .flow-notices-list { max-height: 12rem; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
 .flow-notices-list li + li { border-top: 1px solid var(--line); }
+.request-result { display: block; color: #244e63; }
+.request-check { flex: none; padding: 4px 8px; font-size: 13px; }
 .flow-notice-text { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
-.flow-notices-list .error .flow-notice-text { color: #a25031; }
+.flow-notices-list .error .request-result { display: block; color: #244e63; }
+.request-check { flex: none; padding: 4px 8px; font-size: 13px; }
+.flow-notice-text { color: #a25031; }
 .flow-notices-empty { margin: 0; padding: 12px; text-align: center; color: #586c7e; font-size: 12px; }
 </style>

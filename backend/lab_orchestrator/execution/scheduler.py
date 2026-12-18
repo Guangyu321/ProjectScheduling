@@ -32,6 +32,10 @@ class Scheduler:
         self.reachable = workcell["transport"]["reachable_locations"]
         self.resources = {resource["id"] for resource in workcell["resources"]}
         self.device_states = {}
+        self.grouped = False
+        self.peer_locks = set()
+        self.peer_positions = []
+        self.earlier_stacks = set()
 
     @staticmethod
     def pending_steps(definitions, states):
@@ -73,7 +77,11 @@ class Scheduler:
         capacity = self.plate_capacities[location]
         return (
             capacity is None
-            or sum(position == location for position in positions) < capacity
+            or (
+                sum(position == location for position in positions)
+                + self.peer_positions.count(location)
+            )
+            < capacity
         )
 
     def automatic_routes(self, workflow):
@@ -87,7 +95,7 @@ class Scheduler:
         recipe = (workflow or {}).get("recipe")
         if (
             not isinstance(recipe, dict)
-            or recipe.get("execution_mode") != "parallel"
+            or (not self.grouped and recipe.get("execution_mode") != "parallel")
             or not isinstance(recipe.get("operations"), list)
         ):
             return {}
@@ -210,11 +218,17 @@ class Scheduler:
         )
         if unavailable:
             return "devices", unavailable
-        reserved = [resource for resource in required if resource in held]
+        reserved = [
+            resource
+            for resource in required
+            if resource in held or resource in self.peer_locks
+        ]
         if reserved:
             return "resources", reserved
         if transport:
             gripper = step["device_id"] + ".slot1"
+            if gripper in self.peer_positions:
+                return "gripper_occupied", [gripper]
             occupant = next(
                 (plate for plate, position in positions.items() if position == gripper),
                 None,
@@ -228,6 +242,8 @@ class Scheduler:
             return "position_unknown", [plate]
         if positions[plate] != source:
             return "source_position", [source]
+        if source in self.earlier_stacks:
+            return "stack_queue", [source]
         if source in self.stack_ports:
             head = next(
                 plate_id
