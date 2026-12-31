@@ -51,12 +51,13 @@ class Engine(Controls, Dispatch, Reconciliation, Snapshots):
             self.close()
             raise
 
-    def submit(self, workflow, key):
+    def submit(self, workflow, key, *, run_id=None):
         """
         校验并持久化批次，相同提交键和内容复用原批次。
         Args:
             workflow (dict): 包含样品板、执行步骤和依赖关系的工作流。
             key (str): 用于识别重复提交的幂等键。
+            run_id (str 或 None): 工作站分配的批次编号，独立预演和演示默认使用 UUID。
         Returns:
             str: 新建或已有的批次运行标识。
         """
@@ -74,7 +75,8 @@ class Engine(Controls, Dispatch, Reconciliation, Snapshots):
                 raise ValueError(
                     "v0.1 supports one batch per database; use a new database for another batch"
                 )
-            run_id = str(uuid4())
+            if run_id is None:
+                run_id = str(uuid4())
             db.add(
                 Run,
                 id=run_id,

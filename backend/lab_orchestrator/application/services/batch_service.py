@@ -1,7 +1,6 @@
 """Batch submission, restart handling and scheduling."""
 
 from datetime import datetime, timezone
-from uuid import uuid4
 
 from ...core.exceptions import ResourceNotFoundError
 from ...devices.drivers import DeviceRouter
@@ -40,6 +39,25 @@ class BatchService:
         self.station = station
         self.history = history
         self.alarms = alarms
+
+    def reserve_submission_key(self):
+        """由工作站控制线程预留提交键，重试由调用方复用原键。"""
+        panel = self.station.panel
+        with panel.transaction():
+            number = panel.meta("last_submit_number", 0) + 1
+            while panel.batch_by_key(f"submit_{number:06d}") is not None:
+                number += 1
+            panel.set_meta("last_submit_number", number)
+        return {"key": f"submit_{number:06d}"}
+
+    def _reserve_run_ids(self):
+        panel = self.station.panel
+        with panel.transaction():
+            number = panel.meta("last_run_number", 0) + 1
+            while panel.has_session(f"session_{number:06d}"):
+                number += 1
+            panel.set_meta("last_run_number", number)
+        return f"run_{number:06d}", f"session_{number:06d}"
 
     def restore(self):
         """
@@ -257,10 +275,16 @@ class BatchService:
         ):
             raise ConflictError("请先核实工作站异常，再加入并行批次")
         available_cell = self.station.available_cell()
+        planned_times = {}
         if "recipe" in payload:
             if preview is None:
                 return PreviewPlan(available_cell, recipe)
             workflow = preview.checked_workflow(available_cell, recipe)
+            # Reuse submission validation without scheduling another preview.
+            planned_times = {
+                row["step_id"]: (row["started"], row["ended"])
+                for row in preview.report["timeline"]
+            }
         else:
             workflow = request_body["workflow"]
             if workflow is None:
@@ -269,7 +293,7 @@ class BatchService:
             require_available_route(available_cell, workflow)
         if joining:
             group.check_admission(workflow)
-        session_id = uuid4().hex
+        run_id, session_id = self._reserve_run_ids()
         path = self.station.directory / "batches" / session_id
         faults = self._faults(scenario, workflow)
         router = DeviceRouter(
@@ -280,7 +304,7 @@ class BatchService:
             engine = Engine(self.station.cell, path / "runtime", router)
             if joining:
                 engine.tick(max(b.engine.now for b in group.members.values()))
-            run_id = engine.submit(workflow, key)
+            run_id = engine.submit(workflow, key, run_id=run_id)
             engine.record_submission(run_id, actor, scenario)
             record = {
                 "session_id": session_id,
@@ -303,7 +327,7 @@ class BatchService:
                 engine.close()
             router.close()
             raise
-        batch = Batch(record, engine, router)
+        batch = Batch(record, engine, router, planned_times)
         if not joining:
             group.close()
         group.add(batch)

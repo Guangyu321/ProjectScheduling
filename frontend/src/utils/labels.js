@@ -1,3 +1,5 @@
+export const displayId = id => /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(id) ? id.slice(0, 8) : id;
+
 export function deviceLabels(devices = []) {
     const names = new Map(devices.map(device => [device.id, device.display_name]));
     return id => names.get(id) ?? id;

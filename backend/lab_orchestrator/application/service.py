@@ -292,12 +292,19 @@ class _PanelSession:
             return self.station.register_listener(payload)
         if action == "debug_device":
             return self.devices.debug_device(
-                self.station.cell, self.station.workcell_revision, **payload
+                self.station.cell,
+                self.station.workcell_revision,
+                panel=self.station.panel,
+                **payload,
             )
         if action in ("create_simulation", "update_simulation", "delete_simulation"):
             return self.simulations.change(action, payload)
         if action == "save_draft":
             return self.drafts.save(payload)
+        if action == "reserve_recipe_id":
+            return self.recipes.reserve_recipe_id(**payload)
+        if action == "reserve_submission_key":
+            return self.batches.reserve_submission_key()
         if action == "save_recipe":
             return self.recipes.save_recipe(payload, preview)
         if action == "rename_recipe":

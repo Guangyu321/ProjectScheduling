@@ -1,7 +1,6 @@
 """Examples that run on a fresh software simulator for one configured device."""
 
 from contextlib import closing
-from uuid import uuid4
 
 from ..devices.catalog import catalog
 from ..devices.driver.registry import create_device
@@ -72,7 +71,9 @@ def debug_options(device, transport):
     return demos
 
 
-def run_device_demo(device, transport, capability, parameter_value, input_data):
+def run_device_demo(
+    device, transport, capability, parameter_value, input_data, *, command_id
+):
     """
     在独立模拟设备上运行一次调试动作并关闭设备。
     Args:
@@ -81,6 +82,7 @@ def run_device_demo(device, transport, capability, parameter_value, input_data):
         capability (str): 要调试的设备能力标识。
         parameter_value (str 或 None): 动作所需的条码、方法或目标板位，无参数时可为空。
         input_data (dict): 传给本次模拟的 JSON 输入对象。
+        command_id (str): 当前工作站分配的调试命令编号。
     Returns:
         dict: 含输入、参数、输出及虚拟起止时间的模拟记录。
     """
@@ -122,7 +124,7 @@ def run_device_demo(device, transport, capability, parameter_value, input_data):
         simulator.init_driver(device["id"])
         evidence = simulator.simulate_task(
             {
-                "command_id": f"debug-{uuid4().hex}",
+                "command_id": command_id,
                 "device_name": device["id"],
                 "now": 0,
                 "input_data": input_data,

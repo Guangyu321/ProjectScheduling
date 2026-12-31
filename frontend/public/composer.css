@@ -16,27 +16,23 @@
 
 .flow-settings-panel {
     display: grid;
-    grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
-    align-items: start;
-    gap: 20px;
-    margin-bottom: 20px;
-}
-.flow-settings-form, .flow-settings-panel > .flow-plate-settings {
-    min-width: 0;
-    padding: 20px;
+    gap: 12px;
+    margin-bottom: 16px;
+    padding: 16px 20px;
     border: 1px solid var(--flow-border);
     border-radius: 10px;
-    background: #f9fbfd;
+    background: white;
 }
 .flow-settings-form {
     display: grid;
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
-    align-items: start;
-    gap: 20px;
+    grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr) minmax(140px, .7fr) auto;
+    align-items: end;
+    gap: 16px;
 }
-.flow-settings-form .flow-fields { gap: 12px; }
-.flow-settings-panel .flow-fields label { font-size: 13px; }
-.flow-settings-panel .flow-fields input, .flow-settings-panel .flow-fields select { min-height: 40px; padding: 8px 11px; font-size: 13px; }
+.flow-settings-form .template-picker { grid-template-columns:minmax(0,1fr) auto; align-items:end; }
+.template-picker .flow-feedback { grid-column:1 / -1; grid-row:2; }
+.flow-settings-form label { display:grid; min-width:0; color:#526b82; gap:5px; font-size:13px; }
+.flow-settings-form input, .flow-settings-form select { min-width:0; width:100%; height:40px; padding:8px 11px; font-size:14px; }
 .flow-settings-panel button { min-height: 38px; padding: 7px 12px; font-size: 13px; }
 .flow-settings-panel .flow-ghost { background: transparent; border-color: transparent; color: #526b82; }
 .flow-settings-panel .flow-property-actions { gap: 8px; }
@@ -140,19 +136,13 @@
 .flow-plate-heading, .flow-dialog-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .flow-plate-heading h3 { font-size: 12px; }
 .flow-plate-settings > button { margin-top: 8px; }
-.flow-preview-dialog { width: min(940px, calc(100vw - 28px)); }
 .flow-dialog-title h2 { margin: 0; }
-.preview-timeline { margin: 12px 0; overflow: auto; }
-.preview-timeline .lane-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.preview-route { margin-top: 14px; }
-.preview-route summary { cursor: pointer; color: #287a73; font-size: 13px; }
-.preview-route .table-scroll { margin-top: 9px; }
 
 .flow-visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .flow-page-header h1 { margin: 0; color: #20354a; font-size: 20px; }
 
 @media (max-width: 1200px) {
-    .flow-settings-form { grid-template-columns: minmax(0, 1fr); }
+    .flow-settings-form { grid-template-columns: repeat(2,minmax(0, 1fr)); }
     .flow-designer { grid-template-columns: 155px minmax(0, 1fr) 225px; }
     .flow-palette { padding: 9px; }
 }
@@ -167,7 +157,8 @@
 
 @media (max-width: 600px) {
     #view-composer { margin-top: 13px; }
-    .flow-settings-form, .flow-settings-panel > .flow-plate-settings { padding: 14px; }
+    .flow-settings-panel { padding: 14px; }
+    .flow-settings-form { grid-template-columns:minmax(0,1fr); }
     .flow-designer { grid-template-columns: minmax(0, 1fr); }
     .flow-palette { max-height: 193px; border-right: 0; border-bottom: 1px solid var(--flow-border); }
     .flow-node-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }

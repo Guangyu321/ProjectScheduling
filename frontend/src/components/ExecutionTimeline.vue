@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { stateLabel } from '../utils/labels.js';
 
-const props = defineProps({ state: Object });
+const props = defineProps({ state: Object, report: Object, devices: Array });
 const dialog = ref(null);
 const scroller = ref(null);
 const selected = ref(null);
@@ -18,35 +18,40 @@ const seconds = value => Number(value.toFixed(3));
 const commandState = state => state === 'blocked' ? '待核实' : stateLabel(state);
 
 const timeline = computed(() => {
-    const state = props.state;
+    const { state, report } = props;
     const devices = new Map();
     const records = new Map();
-    if (!state?.run_id) return { devices, records, plates: [], tick: 1 };
+    if (!report && !state?.run_id) return { devices, records, plates: [], tick: 1 };
+    const workflow = report ? report.workflow : state.workflow;
+    const commands = report ? report.timeline : state.commands;
+    const now = report ? report.summary.duration_s : state.sim_time;
 
     const addDevice = (id, name) => devices.set(id, { id, name, color: deviceColor(devices.size) });
-    for (const device of state.devices) addDevice(device.id, device.display_name ?? device.id);
-    const steps = new Map(state.workflow.steps.map(step => [step.id, step]));
-    const plates = new Map(state.workflow.plates.map(plate => [plate.id, { id: plate.id, bars: [], lanes: new Map() }]));
-    const blockedAt = new Map(state.events.filter(event => event.kind === 'blocked')
+    for (const device of props.devices ?? state.devices) addDevice(device.id, device.display_name ?? device.id);
+    const steps = new Map(workflow.steps.map(step => [step.id, step]));
+    const plates = new Map(workflow.plates.map(plate => [plate.id, { id: plate.id, bars: [], lanes: new Map() }]));
+    const blockedAt = new Map((state?.events ?? []).filter(event => event.kind === 'blocked')
         .map(event => [event.body.command_id, event.sim_time]));
-    const latest = state.commands.reduce((end, record) => Math.max(end, record.ended ?? record.started), state.sim_time);
+    const latest = commands.reduce((end, record) => Math.max(end, record.ended ?? record.started), now);
     const tick = Math.max(1, Math.ceil(latest / 5));
     const extent = 5 * tick;
 
-    for (const command of state.commands) {
+    for (const command of commands) {
         const step = steps.get(command.step_id);
-        const plate = plates.get(step?.plate_id);
+        const plate = plates.get(command.plate_id ?? step?.plate_id);
         if (!plate) continue;
-        if (!devices.has(step.device_id)) addDevice(step.device_id, step.device_id);
-        const device = devices.get(step.device_id);
-        const end = command.ended ?? (command.state === 'blocked' ? blockedAt.get(command.id) : null) ?? state.sim_time;
-        const label = `${device.name} · ${command.step_id} · ${seconds(command.started)}–${seconds(end)} 秒 · ${commandState(command.state)}`;
-        const bar = { command, device, plate: plate.id, label, style: {
+        const deviceId = command.device_id ?? step.device_id;
+        if (!devices.has(deviceId)) addDevice(deviceId, deviceId);
+        const device = devices.get(deviceId);
+        const end = command.ended ?? (command.state === 'blocked' ? blockedAt.get(command.id) : null) ?? now;
+        const status = report ? '预计执行' : commandState(command.state);
+        const label = `${device.name} · ${command.step_id} · ${seconds(command.started)}–${seconds(end)} 秒 · ${status}`;
+        const bar = { id: command.id ?? command.step_id, command, device, plate: plate.id, label, status, style: {
             '--execution-color': device.color,
             '--execution-start': `${command.started / extent * 100}%`,
             '--execution-width': `${Math.max(0, end - command.started) / extent * 100}%`,
         } };
-        records.set(command.id, bar);
+        records.set(bar.id, bar);
         plate.bars.push(bar);
         if (!plate.lanes.has(device.id)) plate.lanes.set(device.id, { device, bars: [] });
         plate.lanes.get(device.id).bars.push(bar);
@@ -93,7 +98,7 @@ watch([() => props.state?.sim_time, zoom, follow], async () => {
 
 <template>
     <div>
-        <p class="muted">虚拟时间 · 点击时间条查看步骤记录</p>
+        <p class="muted">{{ report ? '预计虚拟时间 · 点击时间条查看步骤计划' : '虚拟时间 · 点击时间条查看步骤记录' }}</p>
         <template v-if="rows.length">
             <div id="execution-device-legend" class="execution-device-legend" aria-label="设备颜色图例">
                 <span v-for="device in timeline.devices.values()" :key="device.id" :data-device-id="device.id"
@@ -125,10 +130,10 @@ watch([() => props.state?.sim_time, zoom, follow], async () => {
                         :aria-expanded="expanded.has(row.plate)" :disabled="!row.bars.length" @click="togglePlate(row.plate)">{{ row.label }}</button>
                     <span v-else class="execution-label" :title="row.label">{{ row.label }}</span>
                     <div class="execution-track">
-                        <button v-for="bar in row.bars" :key="bar.command.id" type="button" class="execution-bar"
+                        <button v-for="bar in row.bars" :key="bar.id" type="button" class="execution-bar"
                             :class="{ 'execution-bar-uncertain': ['blocked', 'not_started'].includes(bar.command.state) }"
                             :style="bar.style" :data-device-id="bar.device.id" :title="bar.label" :aria-label="bar.label"
-                            @click="open(bar.command.id)"></button>
+                            @click="open(bar.id)"></button>
                     </div>
                 </div>
             </div>
@@ -146,7 +151,7 @@ watch([() => props.state?.sim_time, zoom, follow], async () => {
                     <tbody><tr>
                         <td><code>{{ detail.command.step_id }}</code></td><td>{{ seconds(detail.command.started) }}</td>
                         <td>{{ detail.command.ended == null ? '—' : seconds(detail.command.ended) }}</td>
-                        <td>{{ commandState(detail.command.state) }}</td><td>{{ detail.command.attempt }}</td>
+                        <td>{{ detail.status }}</td><td>{{ detail.command.attempt ?? '—' }}</td>
                     </tr></tbody>
                 </table>
             </div>

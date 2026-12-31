@@ -1,25 +1,33 @@
 import { ref } from 'vue';
-import { saveDraft } from '../api/recipes.js';
-import { copy, freshId } from '../utils/recipe.js';
+import { reserveRecipeId, saveDraft } from '../api/recipes.js';
+import { copy } from '../utils/recipe.js';
+import { resizePlates } from '../utils/batch.js';
 
 export function useDraft(props) {
     const draft = ref(null);
     const baseVersion = ref(0);
     const dirty = ref(false);
     const draftStatus = ref('');
-    const changeId = ref(0);
 
-    function restore(bootstrap) {
+    // A new station may have no default plates. Template validation needs a sample.
+    function withValidationPlate(recipe, cell) {
+        return recipe.plates.length ? recipe : { ...recipe, plates: resizePlates([], 1, cell) };
+    }
+
+    async function restore(bootstrap) {
         if (!draft.value) {
             const saved = bootstrap.draft;
             if (saved?.draft && typeof saved.draft.name === 'string' && typeof saved.draft.id === 'string' &&
                 Array.isArray(saved.draft.operations) && saved.draft.operations.every(item => typeof item?.capability === 'string' || typeof item?.control === 'string') &&
                 Array.isArray(saved.draft.plates) && saved.draft.plates.every(item => typeof item?.id === 'string')) {
-                draft.value = copy(saved.draft);
+                draft.value = withValidationPlate(copy(saved.draft), bootstrap.workcell);
                 baseVersion.value = saved.baseVersion || 0;
                 dirty.value = Boolean(saved.dirty);
+            } else if (!bootstrap.default_recipe.id) {
+                const id = await reserveRecipeId();
+                if (!draft.value) await adopt(withValidationPlate({ ...bootstrap.default_recipe, id }, bootstrap.workcell), 0, false);
             } else {
-                draft.value = copy(bootstrap.default_recipe);
+                draft.value = withValidationPlate(copy(bootstrap.default_recipe), bootstrap.workcell);
             }
         }
         const builtin = bootstrap.default_recipe;
@@ -49,7 +57,6 @@ export function useDraft(props) {
     }
 
     function recordChange(operation) {
-        changeId.value++;
         return persist(typeof operation === 'string' ? operation : 'edit');
     }
 
@@ -65,10 +72,11 @@ export function useDraft(props) {
         return recordChange(operation);
     }
 
-    function blank() {
-        adopt({ ...copy(props.bootstrap.default_recipe), id: freshId('recipe'), name: '新实验流程',
+    async function blank() {
+        const id = await reserveRecipeId();
+        return adopt({ ...withValidationPlate(props.bootstrap.default_recipe, props.bootstrap.workcell), id, name: '新实验流程',
             version: 1, execution_mode: 'serial', operations: [] }, 0, true, 'new');
     }
 
-    return { draft, baseVersion, dirty, draftStatus, changeId, restore, persist, adopt, changed, blank };
+    return { draft, baseVersion, dirty, draftStatus, restore, persist, adopt, changed, blank };
 }

@@ -14,6 +14,7 @@ from ..device_configuration import (
 )
 from ..device_debug import debug_options, run_device_demo
 from ..station import Station, numbered_devices
+from .identifiers import next_number
 
 
 class DeviceService:
@@ -83,7 +84,7 @@ class DeviceService:
         }
 
     @staticmethod
-    def debug_device(cell, revision, device_id, submission=None):
+    def debug_device(cell, revision, device_id, submission=None, *, panel=None):
         """
         查询单机调试选项，或核对配置版本后执行一次模拟。
         Args:
@@ -91,6 +92,7 @@ class DeviceService:
             revision (str): 用于判断调试请求是否过期的工作站配置版本。
             device_id (str): 目标设备的唯一标识。
             submission (dict 或 None): 含配置版本、动作及输入的请求，为空时仅查询选项，默认为 None。
+            panel (Repository 或 None): 仅调试提交时由工作站控制线程提供。
         Returns:
             dict: 可用动作和配置版本，或本次模拟的输入输出记录。
         """
@@ -105,12 +107,16 @@ class DeviceService:
             }
         if submission["expected_revision"] != revision:
             raise ConflictError("设备配置已更新，请重新加载调试动作。")
+        with panel.transaction():
+            number = panel.meta("last_debug_number", 0) + 1
+            panel.set_meta("last_debug_number", number)
         return run_device_demo(
             device,
             transport,
             submission["capability"],
             submission["parameter_value"],
             submission["input_data"],
+            command_id=f"debug_{number:06d}",
         )
 
     def change_device(
@@ -137,8 +143,22 @@ class DeviceService:
             raise ConflictError("工作站配置已更新，请刷新后重试。")
         if not self.station.group.finished():
             raise ConflictError("请先结束当前批次并确认资源释放，再修改设备配置")
+        instance_id = None
+        if action == "create":
+            ids = {
+                row.get("instance_id", "")
+                for row in self.station.configuration["devices"]
+            }
+            last = self.station.panel.meta("last_instance_number", 0)
+            number = next_number("instance_", ids, last)
+            instance_id = f"instance_{number:06d}"
         updated = change_device(
-            self.station.configuration, self.station.profiles, action, device_id, device
+            self.station.configuration,
+            self.station.profiles,
+            action,
+            device_id,
+            device,
+            instance_id=instance_id,
         )
         validate_workcell(updated)
         numbered_devices(updated["devices"])
@@ -146,6 +166,8 @@ class DeviceService:
             updated, device_id if action == "delete" else None
         )
         with self.station.panel.transaction():
+            if instance_id is not None:
+                self.station.panel.set_meta("last_instance_number", number)
             self.station.panel.save_configuration(updated)
         self.station.apply_configuration(updated)
         return self.station.state()

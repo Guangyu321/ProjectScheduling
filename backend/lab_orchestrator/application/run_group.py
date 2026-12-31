@@ -2,7 +2,7 @@
 
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..core.exceptions import ConflictError
 from ..execution.engine import Engine
@@ -14,6 +14,7 @@ class Batch:
     record: dict
     engine: Engine
     router: DeviceRouter
+    planned_times: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def close(self):
         """

@@ -1,7 +1,6 @@
 <script setup>
 import { nextTick, ref } from 'vue';
 import { saveAction } from '../api/recipes.js';
-import { freshId } from '../utils/recipe.js';
 import WorkflowActionFields from './WorkflowActionFields.vue';
 
 const props = defineProps({ catalog: Array, cell: Object, devices: Array, locations: Array, configure: Function });
@@ -12,7 +11,7 @@ const manualActionError = ref('');
 const savingAction = ref(false);
 
 async function open() {
-    manualAction.value = { id: freshId('action'), name: '', custom: true, capability: '' };
+    manualAction.value = { name: '', custom: true, capability: '' };
     manualActionError.value = '';
     await nextTick();
     manualActionDialog.value.showModal();

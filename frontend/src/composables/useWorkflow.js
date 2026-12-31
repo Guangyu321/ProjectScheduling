@@ -1,7 +1,8 @@
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { deviceLabels } from '../utils/labels.js';
 import { appearance, closingControls, controlLabel, controls, createControl, endId, paletteDragType, startId } from '../utils/flow-steps.js';
-import { copy, freshId } from '../utils/recipe.js';
+import { reachableLocations } from '../utils/batch.js';
+import { copy } from '../utils/recipe.js';
 
 export function useWorkflow(props, { draft, changed }, working) {
     const stepList = ref(null);
@@ -13,9 +14,7 @@ export function useWorkflow(props, { draft, changed }, working) {
     const cell = computed(() => props.bootstrap?.workcell);
     const deviceLabel = computed(() => deviceLabels(cell.value?.devices));
     const catalog = computed(() => props.bootstrap?.operation_catalog ?? []);
-    const locations = computed(() => cell.value?.locations.filter(location =>
-        cell.value.transport.reachable_locations.includes(location.id)) ?? []);
-    const plateTypes = computed(() => [...new Set(locations.value.flatMap(location => location.plate_types))]);
+    const locations = computed(() => cell.value ? reachableLocations(cell.value) : []);
     const operation = capability => catalog.value.find(item => item.capability === capability);
     const actionIcon = capability => appearance(operation(capability));
     const label = capability => operation(capability)?.label || capability;
@@ -99,8 +98,29 @@ export function useWorkflow(props, { draft, changed }, working) {
         changed();
     }
 
+    function nextStepId(original) {
+        // Keep copies of copies in the same sequence. Reserve room for _copy_001.
+        const base = original === undefined ? 'step' : original.replace(/_copy_\d{3,}$/, '');
+        const marker = original === undefined ? '_' : '_copy_';
+        const prefix = base.slice(0, 80 - marker.length - 3) + marker;
+        const ids = new Set(draft.value.operations.map(row => row.id));
+        let next = 1;
+        for (const id of ids) {
+            if (!id.startsWith(prefix)) continue;
+            // Legacy step IDs have 12 hex characters, sometimes all digits.
+            const suffix = id.slice(prefix.length);
+            if (/^\d{3,11}$/.test(suffix)) next = Math.max(next, Number(suffix) + 1);
+        }
+        let id;
+        do {
+            const tail = marker + String(next++).padStart(3, '0');
+            id = base.slice(0, 80 - tail.length) + tail;
+        } while (ids.has(id));
+        return id;
+    }
+
     function addOperation(key, index = draft.value.operations.length) {
-        const row = createStep(key, freshId('step'));
+        const row = createStep(key, nextStepId());
         if (row) insertStep(row, index);
     }
 
@@ -135,7 +155,7 @@ export function useWorkflow(props, { draft, changed }, working) {
             selectedNode.value = list[index]?.id ?? list[index - 1]?.id ?? null;
         }
         if (action === 'duplicate') {
-            return insertStep({ ...copy(row), id: freshId('step') }, index + 1);
+            return insertStep({ ...copy(row), id: nextStepId(row.id) }, index + 1);
         }
         if (action === 'toggle' && !closingControls.has(row.control)) row.enabled = row.enabled === false;
         if (action === 'up' || action === 'down') {
@@ -152,11 +172,6 @@ export function useWorkflow(props, { draft, changed }, working) {
         changed();
     }
 
-    function updatePlates(plates) {
-        draft.value.plates = plates;
-        changed();
-    }
-
     function clearSteps() {
         draft.value.operations = [];
         selectNode(null);
@@ -165,11 +180,11 @@ export function useWorkflow(props, { draft, changed }, working) {
     }
 
     return {
-        cell, deviceLabel, catalog, locations, plateTypes, actionIcon, label, stepLabel,
+        cell, deviceLabel, catalog, locations, actionIcon, label, stepLabel,
         selectedNode, selectedPaletteKey, selectedIndex, palettePreview, selectedOperation,
         search, visibleCatalog, visibleControls, visibleCustomActions, customActions, controlNodes,
         stepList, clearDialog, startPaletteDrag, selectNode, previewPaletteNode, addCustomAction,
         configureCustomAction, bindCustomAction, updateAction, addOperation, reorder, editOperation,
-        setConditionField, updatePlates, clearSteps
+        setConditionField, clearSteps
     };
 }

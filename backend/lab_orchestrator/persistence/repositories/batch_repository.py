@@ -6,6 +6,14 @@ from ..storage import Store, digest, encode
 
 
 class BatchRepository(Store):
+    def has_session(self, session_id):
+        return (
+            self.db.one(
+                Batch, Batch.session_id == session_id, columns=(Batch.session_id,)
+            )
+            is not None
+        )
+
     def batch_by_key(self, key):
         """
         按提交键查找已创建的批次。

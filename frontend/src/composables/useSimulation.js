@@ -1,6 +1,6 @@
 import { computed, ref, watch } from 'vue';
-import { saveSimulation } from '../api/recipes.js';
-import { copy, freshId, recordKey } from '../utils/recipe.js';
+import { reserveRecipeId, saveSimulation } from '../api/recipes.js';
+import { copy, recordKey } from '../utils/recipe.js';
 
 export function useSimulation(props, { draft, adopt }, { records, selected, reloadTemplates }, perform) {
     const simulationSearch = ref('');
@@ -34,16 +34,17 @@ export function useSimulation(props, { draft, adopt }, { records, selected, relo
                 body.expected_version = target.version;
             }
             if (mode !== 'delete') body.recipe = copy(draft.value);
+            const keepDraft = mode === 'delete' && draft.value.id === target.id && draft.value.version === target.version;
+            const copyId = keepDraft ? await reserveRecipeId(target.id) : null;
             const saved = await saveSimulation(mode, body);
+            if (copyId) adopt({ ...draft.value, id: copyId, version: 1 });
             simulationSearch.value = '';
             await reloadTemplates();
             if (mode !== 'delete') {
                 selected.value = simulationKey.value = recordKey(saved);
                 adopt(saved.recipe, 0, false, 'save');
-            } else if (draft.value.id === target.id && draft.value.version === target.version) {
-                adopt({ ...draft.value, id: freshId('recipe'), version: 1 });
             }
-            props.notify(mode === 'delete' ? '模拟流程已删除，已有批次不受影响。' : '模拟流程已保存，可在新建模拟批次中选择。');
+            props.notify(mode === 'delete' ? '模拟流程已删除，已有批次不受影响。' : '模拟流程已保存，可在运行总览中选择。');
         });
     }
 

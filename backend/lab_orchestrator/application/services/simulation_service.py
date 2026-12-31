@@ -1,12 +1,12 @@
 """Import and maintain simulation workflows."""
 
 import json
-from uuid import uuid4
 
 from ...execution.controls import ConflictError
 from ...persistence.repositories import utc
 from ...workflows.recipes import compile_recipe
 from ..station import Station
+from .identifiers import next_number
 
 
 class SimulationService:
@@ -116,7 +116,11 @@ class SimulationService:
         if action == "create_simulation":
             if expected != 0:
                 raise ValueError("新建模拟流程的版本应为 0")
-            recipe_id = "builtin_" + uuid4().hex[:12]
+            panel = self.station.panel
+            number = next_number(
+                "builtin_", panel.recipe_ids(), panel.meta("last_builtin_number", 0)
+            )
+            recipe_id = f"builtin_{number:03d}"
         else:
             versions = [
                 r["recipe"]["version"]
@@ -134,6 +138,13 @@ class SimulationService:
             compile_recipe(self.station.cell, recipe)
             record = dict(recipe=recipe, builtin=True, actor=actor, saved_at=utc())
         with self.station.panel.transaction():
+            if action == "create_simulation":
+                self.station.panel.set_meta("last_builtin_number", number)
+            elif action == "delete_simulation":
+                # 保存旧工作站首次删除的编号，避免新流程重新占用。
+                last = self.station.panel.meta("last_builtin_number", 0)
+                high = next_number("builtin_", {recipe_id}, last) - 1
+                self.station.panel.set_meta("last_builtin_number", high)
             if action != "create_simulation":
                 self.station.panel.remove_simulation(recipe_id, expected)
             if action != "delete_simulation":

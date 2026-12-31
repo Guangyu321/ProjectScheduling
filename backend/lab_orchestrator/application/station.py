@@ -259,17 +259,24 @@ class Station:
             self.group.prepare(engine)
         device_states = self.device_states()
         self.last_device_states = device_states
+        view = station_state(
+            self.workcell_view,
+            self.flow,
+            engine,
+            batch.record if batch else self.current,
+            self.error,
+            device_states,
+            self.active_device_controls,
+            snapshot,
+        )
+        focused = batch or self.group.members.get(view["run_id"])
+        if focused and focused.planned_times:
+            for entry in view["schedule"]:
+                interval = focused.planned_times.get(entry["id"])
+                if interval:
+                    entry["planned_start_s"], entry["planned_end_s"] = interval
         return {
-            **station_state(
-                self.workcell_view,
-                self.flow,
-                engine,
-                batch.record if batch else self.current,
-                self.error,
-                device_states,
-                self.active_device_controls,
-                snapshot,
-            ),
+            **view,
             "workcell_revision": self.workcell_revision,
             "batch_group": self.group.describe(),
             "group_limit": self.group.limit,

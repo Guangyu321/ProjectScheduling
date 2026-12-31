@@ -1,7 +1,5 @@
 """Build and persist device instances in the editable station topology."""
 
-from uuid import uuid4
-
 from ..core.exceptions import ResourceNotFoundError
 from ..workflows.validation import normalize_custom_actions, require
 from .station import numbered_devices
@@ -111,7 +109,7 @@ def _slot_changes(cell, device, records, old_slots):
     return slots, reachable
 
 
-def change_device(cell, profiles, action, device_id, values):
+def change_device(cell, profiles, action, device_id, values, *, instance_id=None):
     """
     按设备变更同步调整工作站的板位、资源和可达范围。
     Args:
@@ -120,6 +118,7 @@ def change_device(cell, profiles, action, device_id, values):
         action (str): 变更方式，可选 create、update 或 delete。
         device_id (str 或 None): 目标设备标识，新建时可为空。
         values (dict 或 None): 新建或更新的设备字段，删除时无需提供。
+        instance_id (str 或 None): 新建设备时由工作站分配的实例编号。
     Returns:
         dict: 变更后的工作站配置。
     """
@@ -215,6 +214,7 @@ def change_device(cell, profiles, action, device_id, values):
 
     if action == "create":
         device_id = f"{prefix}_{number}"
+        require(instance_id, "新建设备缺少实例编号")
         require(
             not any(device["id"] == device_id for device in devices),
             "设备 ID 已存在，请更换编号",
@@ -222,7 +222,7 @@ def change_device(cell, profiles, action, device_id, values):
         previous = {
             "kind": kind,
             "id": device_id,
-            "instance_id": uuid4().hex,
+            "instance_id": instance_id,
             "driver": "simulated",
             "state": "idle",
             "capabilities": profile["capabilities"],

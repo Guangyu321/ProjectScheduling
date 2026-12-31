@@ -9,6 +9,12 @@ router = APIRouter(tags=["批次"])
 write = write_router()
 
 
+@write.post("/runs/reserve-key")
+def reserve_submission_key(service: Service):
+    """为一次新批次提交预留幂等键。"""
+    return service.call("reserve_submission_key")
+
+
 @write.post("/runs", status_code=201)
 def create_run(service: Service, body: schemas.CreateRun):
     """

@@ -1,8 +1,8 @@
 import { computed, ref, shallowRef } from 'vue';
-import { deleteRecipe, fetchCatalog, renameRecipe, saveRecipe } from '../api/recipes.js';
-import { copy, freshId, recordKey } from '../utils/recipe.js';
+import { deleteRecipe, fetchCatalog, renameRecipe, reserveRecipeId, saveRecipe } from '../api/recipes.js';
+import { copy, recordKey } from '../utils/recipe.js';
 
-export function useRecipe(props, { draft, baseVersion, dirty, adopt }, perform, stepLabel) {
+export function useRecipe(props, { draft, baseVersion, dirty, adopt }, perform) {
     const records = shallowRef([]);
     const exampleErrors = shallowRef([]);
     const selected = ref('');
@@ -62,9 +62,13 @@ export function useRecipe(props, { draft, baseVersion, dirty, adopt }, perform, 
             const identity = { recipe_id: recipe.id, actor, expected_version: latestVersion };
             templateError.value = '';
             if (mode === 'delete') {
+                // Reserve before deleting so a failed request leaves the template intact.
+                const editingDeletedVersion = draft.value.id === recipe.id && baseVersion.value > 0 &&
+                    (deleteScope.value === 'template' || baseVersion.value === recipe.version);
+                const copyId = editingDeletedVersion ? await reserveRecipeId(recipe.id) : null;
                 const result = await deleteRecipe({ ...identity, version: recipe.version, scope: deleteScope.value });
-                if (draft.value.id === recipe.id && result.deleted_versions.includes(baseVersion.value)) {
-                    adopt({ ...draft.value, id: freshId('recipe'), version: 1 });
+                if (copyId && result.deleted_versions.includes(baseVersion.value)) {
+                    adopt({ ...draft.value, id: copyId, version: 1 });
                 }
                 await reloadTemplates();
                 const remaining = latestTemplate(recipe.id);
@@ -75,7 +79,7 @@ export function useRecipe(props, { draft, baseVersion, dirty, adopt }, perform, 
                 if (!name) throw new Error('请填写模板名称。');
                 const saved = mode === 'rename'
                     ? await renameRecipe({ ...identity, name })
-                    : await saveRecipe({ recipe: { ...recipe, name, id: freshId('recipe'), version: 1 }, actor, expected_version: 0, operation: 'copy' });
+                    : await saveRecipe({ recipe: { ...recipe, name, id: await reserveRecipeId(recipe.id), version: 1 }, actor, expected_version: 0, operation: 'copy' });
                 if (mode === 'rename' && draft.value.id === recipe.id && baseVersion.value === latestVersion) {
                     const current = dirty.value ? { ...draft.value, name, version: saved.recipe.version } : saved.recipe;
                     adopt(current, saved.recipe.version, dirty.value);
@@ -97,7 +101,7 @@ export function useRecipe(props, { draft, baseVersion, dirty, adopt }, perform, 
             const recipe = copy(draft.value);
             let expected = baseVersion.value;
             if (asNew || recipe.id.startsWith('builtin_')) {
-                recipe.id = freshId('recipe');
+                recipe.id = await reserveRecipeId(recipe.id);
                 recipe.version = 1;
                 expected = 0;
             }
@@ -109,31 +113,9 @@ export function useRecipe(props, { draft, baseVersion, dirty, adopt }, perform, 
         });
     }
 
-    async function runOptions(preferred) {
-        await reloadTemplates();
-        function createOption(id, title, recipe, modified = false) {
-            const frozen = copy(recipe);
-            return {
-                id, label: title,
-                summary: `${frozen.name} · ${frozen.plates.length} 块板 · ${frozen.execution_mode === 'parallel' ? '交错执行' : '逐板执行'}：${frozen.operations.filter(item => item.enabled !== false).map(stepLabel).join(' → ') || '尚未添加启用步骤'}`,
-                snapshot: () => modified ? { ...copy(frozen), id: freshId('draft'), version: 1 } : copy(frozen)
-            };
-        }
-        const options = records.value.map(record => {
-            const title = `${record.recipe.name} · v${record.recipe.version}` + (record.builtin ? '（模拟流程）' : '');
-            return createOption(recordKey(record), title, record.recipe);
-        });
-        if (draft.value.plates.length && draft.value.operations.some(item => item.enabled !== false)) {
-            options.push(createOption('__draft', '当前编排内容' + (dirty.value ? '（未保存）' : ''), draft.value, dirty.value));
-        } else if (!options.length || preferred === '__draft') {
-            throw new Error('请先在「流程编排」中添加样品板和步骤，或导入流程。');
-        }
-        return { options, errors: exampleErrors.value };
-    }
-
     return {
         records, exampleErrors, selected, selectedTemplate, reloadTemplates, refreshTemplates,
         templateDialog, templateAction, templateTitles, templateName, templateError, deleteScope,
-        openTemplateAction, manageTemplate, savedAt, load, save, runOptions
+        openTemplateAction, manageTemplate, savedAt, load, save
     };
 }

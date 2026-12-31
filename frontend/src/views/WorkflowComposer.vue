@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useDraft } from '../composables/useDraft.js';
 import { usePreview } from '../composables/usePreview.js';
 import { useRecipe } from '../composables/useRecipe.js';
@@ -8,15 +8,12 @@ import { useWorkflow } from '../composables/useWorkflow.js';
 import { appearance, closingControls, comparisons, conditionFields, loopControls, startId } from '../utils/flow-steps.js';
 import { recordKey } from '../utils/recipe.js';
 import ManualActionDialog from '../components/ManualActionDialog.vue';
-import PreviewTimeline from '../components/PreviewTimeline.vue';
-import SamplePlateEditor from '../components/SamplePlateEditor.vue';
 import WorkflowActionFields from '../components/WorkflowActionFields.vue';
 import WorkflowStepList from '../components/WorkflowStepList.vue';
 
-const props = defineProps({ bootstrap: Object, devices: Array, actor: Function, notify: Function, active: Boolean });
-const emit = defineEmits(['ready', 'open-run']);
+const props = defineProps({ bootstrap: Object, devices: Array, actor: Function, notify: Function, active: Boolean, running: Boolean });
+const emit = defineEmits(['catalog', 'configure']);
 const working = ref(false);
-const samplePlateEditor = ref(null);
 const manualActionDialog = ref(null);
 
 async function perform(action, onError) {
@@ -32,23 +29,31 @@ async function perform(action, onError) {
 const editor = useDraft(props);
 const { draft, draftStatus, persist, changed, blank } = editor;
 const {
-    cell, deviceLabel, catalog, locations, plateTypes, actionIcon, label, stepLabel,
+    cell, deviceLabel, catalog, locations, actionIcon, stepLabel,
     selectedNode, selectedPaletteKey, selectedIndex, palettePreview, selectedOperation,
     search, visibleCatalog, visibleControls, visibleCustomActions, customActions, controlNodes,
     stepList, clearDialog, startPaletteDrag, selectNode, previewPaletteNode, addCustomAction,
     configureCustomAction, bindCustomAction, updateAction, addOperation, reorder, editOperation,
-    setConditionField, updatePlates, clearSteps
+    setConditionField, clearSteps
 } = useWorkflow(props, editor, working);
-const library = useRecipe(props, editor, perform, stepLabel);
+const library = useRecipe(props, editor, perform);
 const {
     records, exampleErrors, selected, selectedTemplate, templateDialog, templateAction,
     templateTitles, templateName, templateError, deleteScope, openTemplateAction, manageTemplate,
-    savedAt, load, save, runOptions
+    savedAt, load, save
 } = library;
 const { simulationSearch, simulationKey, simulations, simulation, manageSimulation } =
     useSimulation(props, editor, library, perform);
-const { preview, previewSummary, previewDialog, fileInput, previewDraft, importRecipe, exportRecipe } =
+const { fileInput, previewDraft, importRecipe, exportRecipe } =
     usePreview(props, editor, perform);
+
+const savedKey = computed(() => {
+    if (!draft.value || editor.dirty.value) return '';
+    const key = recordKey({ recipe: draft.value });
+    return records.value.some(item => recordKey(item) === key) ? key : '';
+});
+
+watch(records, value => emit('catalog', value));
 
 watch(() => props.active, active => {
     if (active && draft.value) library.refreshTemplates();
@@ -57,13 +62,17 @@ watch(() => props.active, active => {
 watch(() => props.bootstrap, async bootstrap => {
     if (!bootstrap) return;
     const initial = !draft.value;
-    editor.restore(bootstrap);
-    if (initial) selected.value = recordKey({ recipe: draft.value });
+    try {
+        await editor.restore(bootstrap);
+    } catch (error) {
+        props.notify('初始化流程失败：' + error.message, true, error.requestId);
+    }
+    if (initial && draft.value) selected.value = recordKey({ recipe: draft.value });
     await library.refreshTemplates();
-    emit('ready', true);
+    if (!records.value.length) emit('catalog', records.value);
 }, { immediate: true });
 
-defineExpose({ runOptions });
+defineExpose({ refreshTemplates: library.refreshTemplates });
 </script>
 
 <template>
@@ -74,13 +83,13 @@ defineExpose({ runOptions });
                 <small v-if="draftStatus" role="status">{{ draftStatus }}</small>
                 <button v-if="draftStatus.includes('未同步')" type="button" @click="persist()">重试同步</button>
                 <button id="save-recipe" type="button" class="flow-primary" @click="save(false)"><span aria-hidden="true">▣</span> 保存流程</button>
-                <button id="validate-recipe" type="button" @click="previewDraft(false)"><span aria-hidden="true">☑</span> 校验</button>
-                <button id="run-recipe" type="button" class="flow-primary" @click="emit('open-run', '__draft')"><span aria-hidden="true">▷</span> 运行流程</button>
-                <button id="preview-recipe" type="button" @click="previewDraft()"><span aria-hidden="true">↻</span> 仿真预览</button>
+                <button id="validate-recipe" type="button" @click="previewDraft()"><span aria-hidden="true">☑</span> 校验</button>
+                <button v-if="!running" id="configure-batch" type="button" :disabled="!savedKey" :title="savedKey ? '使用当前已保存版本' : '请先保存当前流程'"
+                    @click="emit('configure', savedKey)">去运行总览配置批次 →</button>
             </div>
             <section id="flow-settings-panel" class="flow-settings-panel" aria-label="流程设置">
                 <div class="flow-settings-form">
-                    <div class="flow-fields">
+                    <div class="flow-fields template-picker">
                         <label>已保存模板<select id="recipe-template" v-model="selected">
                             <option v-if="!records.length" value="">暂无已保存流程</option>
                             <option v-for="record in records" :key="recordKey(record)" :value="recordKey(record)">
@@ -88,15 +97,24 @@ defineExpose({ runOptions });
                             </option>
                         </select></label>
                         <p v-for="error in exampleErrors" :key="error" class="flow-feedback error" role="alert">示例未加载 · {{ error }}</p>
+                        <button id="load-recipe" type="button" :disabled="!selected" @click="load">加载模板</button>
+                    </div>
+                    <label>流程名称<input id="recipe-name" v-model="draft.name" maxlength="100" @input="changed"></label>
+                    <label>默认执行方式<select id="execution-mode" v-model="draft.execution_mode" @change="changed">
+                        <option value="serial">逐板执行</option><option value="parallel">交错执行</option>
+                    </select></label>
+                    <button id="blank-recipe" type="button" @click="perform(blank)">新建流程</button>
+                </div>
+                <details class="flow-more">
+                    <summary>更多操作</summary>
+                    <div class="flow-fields">
                         <div class="flow-property-actions">
-                            <button id="load-recipe" type="button" :disabled="!selected" @click="load">加载模板</button>
                             <button id="rename-template" type="button" :disabled="!selectedTemplate || selectedTemplate.builtin" @click="openTemplateAction('rename')">重命名</button>
                             <button id="copy-template" type="button" :disabled="!selectedTemplate" @click="openTemplateAction('copy')">另存副本</button>
                             <button id="delete-template" type="button" class="danger" :disabled="!selectedTemplate || selectedTemplate.builtin" @click="openTemplateAction('delete')">删除</button>
                         </div>
                         <p v-if="selectedTemplate?.saved_at" class="flow-property-hint">{{ savedAt(selectedTemplate) }} · {{ selectedTemplate.actor }}</p>
                         <div class="flow-property-actions">
-                            <button id="blank-recipe" type="button" @click="blank">新建流程</button>
                             <button id="save-recipe-as" type="button" @click="save(true)">另存当前草稿</button>
                         </div>
                         <div class="flow-property-actions">
@@ -105,12 +123,6 @@ defineExpose({ runOptions });
                             <button id="clear-flow" type="button" class="flow-ghost" :disabled="!draft.operations.length" @click="clearDialog.showModal()">清空步骤</button>
                             <input id="recipe-file" ref="fileInput" type="file" accept=".json,application/json" hidden @change="importRecipe">
                         </div>
-                    </div>
-                    <div class="flow-fields">
-                        <label>流程名称<input id="recipe-name" v-model="draft.name" maxlength="100" @input="changed"></label>
-                        <label>多板执行方式<select id="execution-mode" v-model="draft.execution_mode" @change="changed">
-                            <option value="serial">逐板执行</option><option value="parallel">交错执行</option>
-                        </select></label>
                         <div class="simulation-library">
                             <label>模拟流程<input type="search" id="simulation-search" v-model="simulationSearch"
                                 placeholder="搜索名称或编号" @input="simulationKey = ''"></label>
@@ -128,9 +140,7 @@ defineExpose({ runOptions });
                             </div>
                         </div>
                     </div>
-                </div>
-                <SamplePlateEditor ref="samplePlateEditor" :plates="draft.plates" :locations="locations" :devices="cell?.devices ?? []"
-                    :plate-types="plateTypes" @change="updatePlates" />
+                </details>
             </section>
 
             <div class="flow-designer">
@@ -209,7 +219,7 @@ defineExpose({ runOptions });
                         <template v-else-if="selectedNode">
                             <h3>{{ selectedNode === startId ? '开始' : '结束' }}</h3>
                             <p class="muted">{{ selectedNode === startId ? '创建批次后从样品板的初始位置开始执行。' : '流程结束时核对最终板位。如需移板，请在结束前添加机械臂转运。' }}</p>
-                            <button type="button" @click="samplePlateEditor.open()">配置样品板</button>
+                            <p class="flow-property-hint">样本板数量和起止位置在运行总览中配置。</p>
                         </template>
                         <p v-else class="flow-property-hint">选择执行步骤，配置设备参数或控制条件。</p>
                     </div>
@@ -218,11 +228,6 @@ defineExpose({ runOptions });
 
             <ManualActionDialog ref="manualActionDialog" :catalog="catalog" :cell="cell" :devices="devices"
                 :locations="locations" :configure="configureCustomAction" @saved="addCustomAction" />
-            <dialog id="flow-preview-dialog" ref="previewDialog" class="flow-preview-dialog">
-                <div class="flow-dialog-title"><h2>仿真预览</h2><button id="close-flow-preview" type="button" @click="previewDialog.close()">关闭</button></div>
-                <p class="muted">{{ previewSummary }}</p>
-                <div id="recipe-preview"><PreviewTimeline v-if="preview" :report="preview" :devices="cell.devices" :operation-label="label" /></div>
-            </dialog>
             <dialog ref="clearDialog" aria-labelledby="flow-clear-title">
                 <h2 id="flow-clear-title">清空执行步骤</h2>
                 <p class="muted">清除当前草稿中的设备步骤，已保存模板可重新加载。</p>
@@ -255,6 +260,9 @@ defineExpose({ runOptions });
 </template>
 
 <style scoped>
+.flow-more { padding-top:12px; border-top:1px solid var(--flow-border); }
+.flow-more summary { color:#24737b; cursor:pointer; font-weight:600; width:fit-content; }
+.flow-more > div { margin-top:12px; }
 .simulation-library { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.4fr); align-items:end; gap:8px; }
 .simulation-library select { width:100%; min-width:0; }
 .simulation-library .flow-property-actions { grid-column:1 / -1; flex-wrap:wrap; }

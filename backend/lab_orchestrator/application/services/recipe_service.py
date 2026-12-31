@@ -1,11 +1,13 @@
 """Versioned templates, previews and custom operations."""
 
 import copy
+import re
 from datetime import datetime, timezone
 
 from ...execution.controls import ConflictError
 from ...workflows.recipes import validate_custom_action
 from ..station import Station
+from .identifiers import next_number
 from .preview import PreviewPlan
 
 
@@ -40,13 +42,59 @@ class RecipeService:
         Returns:
             dict: 含已保存动作 step 的结果。
         """
-        step = self.validate_custom_action(payload)["step"]
+        step = payload.get("step")
         with self.station.panel.transaction():
             actions = self.station.panel.meta("custom_actions", [])
-            if any(a["id"] == step["id"] for a in actions):
+            ids = {action["id"] for action in actions}
+            if isinstance(step, dict) and "id" not in step:
+                number = next_number("action_", ids)
+                step = {**step, "id": f"action_{number:03d}"}
+            validate_custom_action(self.station.cell, step)
+            if step["id"] in ids:
                 raise ConflictError("动作编号已存在")
             self.station.panel.set_meta("custom_actions", [*actions, step])
         return {"step": step}
+
+    def reserve_recipe_id(self, copy_of=None, draft_of=None):
+        """在当前工作站预留编号，已删除的模板和放弃的草稿也占用序号。"""
+        panel = self.station.panel
+        with panel.transaction():
+            ids = panel.recipe_ids()
+            draft = panel.meta("draft") or {}
+            if draft.get("draft"):
+                ids.add(draft["draft"]["id"])
+            base, suffix = "recipe", "_"
+            if copy_of is not None and draft_of is not None:
+                raise ValueError("请选择副本或运行草稿编号")
+            source = copy_of if copy_of is not None else draft_of
+            if source is not None:
+                # 另存未同步的本地草稿时，原编号可能还不在模板库中。
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", source):
+                    raise ValueError("原流程编号无效")
+                suffix = "_copy_" if copy_of is not None else "_draft_"
+                base = (
+                    re.sub(r"_copy_[0-9]{3,}$", "", source)
+                    if copy_of is not None
+                    else source
+                )
+                if copy_of is not None and base.startswith("builtin_"):
+                    base = "recipe_" + base
+            # 长编号只缩短原名称，保留完整的后缀和序号。
+            prefix = base[: 80 - len(suffix) - 3] + suffix
+            counter = (
+                "last_recipe_number"
+                if source is None
+                else "last_recipe_number:" + prefix
+            )
+            number = next_number(prefix, ids, panel.meta(counter, 0))
+            while True:
+                tail = f"{suffix}{number:03d}"
+                recipe_id = base[: 80 - len(tail)] + tail
+                if recipe_id not in ids:
+                    break
+                number += 1
+            panel.set_meta(counter, number)
+        return {"id": recipe_id}
 
     @staticmethod
     def recipe_catalog(panel):

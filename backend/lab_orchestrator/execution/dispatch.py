@@ -8,6 +8,15 @@ from ..core.serialization import encode
 
 
 class Dispatch:
+    def _next_command_id(self, db):
+        """在命令预留事务中递增，回滚时同步撤销取号。"""
+        run_id = db.one(Run, columns=(Run.id,))[0]
+        if not run_id.startswith("run_"):
+            return str(uuid4())
+        number = self.store.meta("last_command_number", 0) + 1
+        self.store.set_meta("last_command_number", number)
+        return f"{run_id}_cmd_{number:06d}"
+
     def _bind_route(self, db, step, route):
         """
         将选中的转运目标同步到入站、处理和出站步骤及工作流定义。
@@ -61,7 +70,7 @@ class Dispatch:
             if chosen is not step:
                 self._bind_route(db, chosen, route)
                 step = chosen
-            command_id = str(uuid4())
+            command_id = self._next_command_id(db)
             attempt = (
                 db.maximum(Command, Command.attempt, Command.step_id == step["id"]) + 1
             )

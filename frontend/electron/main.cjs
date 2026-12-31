@@ -8,7 +8,8 @@ const assetTypes = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'te
 const apiPaths = {
     GET: [/^\/api\/v1\/(?:bootstrap|state|history|events|alarms\/(?:live|history)|devices|simulations|recipes|recipes\/(?:catalog|draft)|drivers|requests\/[a-f0-9]{32})$/, /^\/api\/v1\/devices\/[^/]+(?:\/debug)?$/],
     POST: [
-        /^\/api\/v1\/(?:recipes(?:\/(?:draft|preview|validate-action|save-action|rename|delete))?|simulations(?:\/(?:update|delete))?|runs(?:\/[a-z0-9-]+\/(?:pause|resume|cancel|terminate|recover|select))?|alarms\/[a-z0-9-]+\/acknowledge|recoveries\/[a-z0-9-]+\/(?:resolve|handle))$/i,
+        /^\/api\/v1\/runs\/reserve-key$/,
+        /^\/api\/v1\/(?:recipes(?:\/(?:reserve-id|draft|preview|validate-action|save-action|rename|delete))?|simulations(?:\/(?:update|delete))?|runs(?:\/[a-z0-9_-]+\/(?:pause|resume|cancel|terminate|recover|select))?|alarms\/[a-z0-9_-]+\/acknowledge|recoveries\/[a-z0-9_-]+\/(?:resolve|handle))$/i,
         /^\/api\/v1\/devices(?:\/[^/]+\/(?:availability|configuration|delete|debug))?$/
     ]
 };

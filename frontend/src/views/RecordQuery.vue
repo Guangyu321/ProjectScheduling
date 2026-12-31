@@ -1,6 +1,7 @@
 <script setup>
 import { ref, watch } from 'vue';
 import { fetchRecords } from '../api/batches.js';
+import { displayId } from '../utils/labels.js';
 
 const props = defineProps({
     endpoint: String, active: Boolean, refreshKey: String, placeholder: String,
@@ -124,7 +125,7 @@ watch(() => [props.active, props.runId, props.refreshKey], ([active, run], old) 
             <button type="button" @click="reset">重置</button>
             <button type="button" :id="refreshId" @click="load(page)">刷新</button>
         </div>
-        <span v-if="runId">批次 {{ runId.slice(0, 8) }} <button type="button" @click="reset">全部批次</button></span>
+        <span v-if="runId">批次 {{ displayId(runId) }} <button type="button" @click="reset">全部批次</button></span>
         <div class="pager">
             <button type="button" :disabled="loading || !page" @click="load(page - 1)">上一页</button>
             <span>第 {{ page + 1 }} 页</span>

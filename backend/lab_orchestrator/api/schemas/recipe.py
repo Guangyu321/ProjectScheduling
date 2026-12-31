@@ -3,6 +3,12 @@
 from .common import Number, Object, Payload, Text
 
 
+class ReserveRecipeId(Payload):
+    field_error = "流程编号请求无效"
+    copy_of: str | None = None
+    draft_of: str | None = None
+
+
 class Draft(Payload):
     field_error = "草稿请求字段无效"
     actor: Text

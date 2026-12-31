@@ -8,6 +8,14 @@ from ._common import _matches
 
 
 class RecipeRepository(Store):
+    def recipe_ids(self):
+        """只读取编号，保留已删除的模板版本。"""
+        return {
+            row[0]
+            for model in (Template, Simulation)
+            for row in self.db.rows(model, columns=(model.id,))
+        }
+
     def recipes(self, simulation=False, q=""):
         """
         按标识或名称筛选模拟流程或模板版本并排序。

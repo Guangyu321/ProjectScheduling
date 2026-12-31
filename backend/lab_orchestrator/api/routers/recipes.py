@@ -46,6 +46,12 @@ def draft(service: Service, params: Filters):
     return service.call("draft", **params)
 
 
+@write.post("/recipes/reserve-id")
+def reserve_recipe_id(service: Service, body: schemas.ReserveRecipeId):
+    """为当前工作站预留新的流程编号。"""
+    return service.call("reserve_recipe_id", **body.fields())
+
+
 @write.post("/recipes/draft")
 def save_draft(service: Service, body: schemas.Draft):
     """

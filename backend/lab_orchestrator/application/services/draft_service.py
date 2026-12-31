@@ -1,7 +1,5 @@
 """Editor defaults and station draft persistence."""
 
-from uuid import uuid4
-
 from ..station import Station
 
 
@@ -32,7 +30,8 @@ class DraftService:
             return simulations[0]["recipe"]
         locations = {slot["id"] for slot in cell["locations"]}
         return {
-            "id": "recipe_" + uuid4().hex[:12],
+            # 这是空白模板。编辑器未找到可恢复的草稿时才申请编号。
+            "id": "",
             "name": "新流程",
             "version": 1,
             "execution_mode": "serial",

@@ -2,7 +2,7 @@
 import { computed, ref, shallowRef } from 'vue';
 import RecordQuery from './RecordQuery.vue';
 import { acknowledgePath, recoveryPath } from '../api/batches.js';
-import { deviceLabels } from '../utils/labels.js';
+import { displayId, deviceLabels } from '../utils/labels.js';
 
 const props = defineProps({ active: Boolean, state: Object, notice: Object, actor: Function, act: Function, notify: Function, busy: Boolean });
 const dialog = ref(null);
@@ -129,7 +129,7 @@ function resolve() {
                                 <td>{{ index + 1 }}</td><td>{{ deviceLabel(alarm.device_id) || '—' }}</td>
                                 <td class="alarm-detail">{{ alarm.reason }}</td>
                                 <td class="alarm-detail"><div>步骤 {{ alarm.step_id || '—' }}</div>
-                                    <small class="muted">批次 {{ alarm.run_id?.slice(0, 8) }} · 命令 {{ alarm.command_id.slice(0, 8) }}</small>
+                                    <small class="muted">批次 {{ displayId(alarm.run_id) }} · 命令 {{ displayId(alarm.command_id) }}</small>
                                     <div v-if="alarm.recovery?.actor" class="muted">核实人 {{ alarm.recovery.actor }} · {{ alarm.recovery.reason }}</div>
                                 </td>
                                 <td><span class="badge warn alarm-priority">高</span></td>
